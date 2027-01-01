@@ -1,50 +1,172 @@
+<div align="center">
+
 # Memory Hub
 
-自托管的中文 Web 控制台，适用于使用 PostgreSQL 和 pgvector 的 Basic Memory 1.1.0。一个管理账号，桌面与移动端布局。独立部署，不替换已有 MCP 地址。
+**面向 Basic Memory 的自托管 Web 控制台与项目级 MCP 权限网关**
 
-- 查看项目、笔记数、向量数、维度、PostgreSQL、pgvector 版本以及只读备份状态。
-- 按项目浏览 Markdown，实时预览，创建、修改和删除笔记。更新及删除使用 Basic Memory 的版本校验值。
-- 支持全文、混合和向量检索。模型与索引由上游 Basic Memory 管理。
-- 新建与切换项目。项目文件存储在 Basic Memory 容器中的持久化目录。
-- 为 Agent 签发项目级只读或读写令牌，可设置 1–365 天有效期、查看调用统计与脱敏审计日志、按保留期清理及随时撤销。只在签发时显示完整令牌。
-- 知识图谱视图（Cytoscape.js）：按项目按需加载与一跳展开，区分双向链接、孤立笔记与断链，点击节点打开原笔记。
+简体中文 | [English](README.en.md) | [Français](README.fr.md)
 
-[开发路线与分阶段验收](docs/DEVELOPMENT.md) · V1.0 与 V1.1 已实现，V2.0 为规划。
+[![Release](https://img.shields.io/badge/release-v1.1.0-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
+[![License](https://img.shields.io/badge/license-MITNC--1.1-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.13+-3776AB.svg)](https://www.python.org/)
+[![Node](https://img.shields.io/badge/node-22+-339933.svg)](https://nodejs.org/)
+[![Basic Memory](https://img.shields.io/badge/Basic%20Memory-1.1.0-087968.svg)](https://github.com/basicmachines-co/basic-memory)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%20%2B%20pgvector-336791.svg)](https://github.com/pgvector/pgvector)
 
-## 数据流与权限
+</div>
 
-Vue 3、Lucide、Cytoscape.js、markdown-it、DOMPurify 构成前端。FastAPI 后端通过 FastMCP 连接 Basic Memory，所有笔记变更由上游写入。asyncpg 使用只读角色查询统计、笔记列表与图谱关系。令牌摘要、项目授权范围、审计日志和管理员会话保存在独立 SQLite 文件中。无需调用外部语言模型。
+---
 
-管理页面使用 HTTPS 和 Secure、HttpOnly、SameSite=Strict 会话 Cookie，8 小时后到期，重启清除登录会话。令牌不会因重启失效。仅部署在可信私网中，客户端需信任服务证书的签发 CA。不要给容器挂载 Docker socket 或宿主机管理凭据。
+## 简介
 
-新 Agent 优先在「访问令牌」中单独签发短期、限定具体项目的只读令牌，确需修改时再授予读写权限。每个 Agent 使用自己的令牌连接 `https://<host>:8444/mcp`，传输为 Streamable HTTP，认证为 Bearer。此入口仅代理基本工具协议，支持初始化、工具列表和调用，按请求返回 JSON 或缓冲的 SSE，不提供独立常驻 GET 事件流。服务端按稳定项目标识（`project.external_id`）校验工具参数、跨项目路径、`bm_search` 批量/全局查询以及 `bm_move` 目标项目，并在 `bm_project_list` 中过滤未授权项目。V1.0 存量令牌在迁移后默认保持「旧版全部项目」并在界面标出差异，便于逐步替换而不中断现有连接。两者都不能通过该入口创建项目。撤销只影响本服务签发的令牌，已有外部入口由原网关管理。上游原始 MCP 接口只应挂在受信任的内部网络。
+Memory Hub 为使用 **PostgreSQL + pgvector** 的 **Basic Memory 1.1.0** 提供轻量化中文 Web 控制台和独立的 Agent MCP 接入网关。它专注于三个核心目标：**看见库里的内容、安全地修改笔记、精细控制并随时撤销每个 Agent 的访问权限**。
+
+整个系统只维护一份笔记文件与一套向量索引，不引入额外大语言模型，不替换原有 MCP 地址，适合部署在可信私有网络中。
+
+## 核心特性
+
+- **工作空间概览**：实时展示各项目笔记数、向量分块、维度、PostgreSQL / pgvector 版本、数据库体积及只读备份状态。
+- **记忆库与安全编辑**：按项目浏览 Markdown 笔记、实时安全预览（`markdown-it` + `DOMPurify`，禁用内联 HTML/脚本），支持全文、混合和语义向量检索；更新与删除强制携带上游版本校验值防止并发覆盖。
+- **项目级 MCP 权限隔离（V1.1）**：为每个 Agent 签发独立的 Bearer 令牌（1–365 天，完整密钥仅显示一次），按稳定的项目标识（`project.external_id`）校验工具参数、跨项目路径、`bm_search` 批量/全局查询与 `bm_move` 目标项目，并在 `bm_project_list` 中过滤未授权项目。V1.0 存量令牌升级后自动保留兼容模式并在界面标注迁移提示。
+- **审计日志与 Agent 统计（V1.1）**：按令牌内部编号记录调用时间、工具名、项目、结果（成功 / 拒绝 / 上游失败）及耗时，严禁记录请求正文、认证头、凭据或笔记内容；支持按条件筛选、JSON/CSV 脱敏导出以及可配置保留期的日志清理。
+- **交互式知识图谱（V1.1）**：基于 Cytoscape.js 按项目按需加载与一跳展开关联节点，清晰区分双向链接、孤立笔记与断链，点击实存节点可直接打开原笔记并严格限制单次加载节点数。
+- **防撤销复活的备份与恢复（V1.1）**：提供独立于容器的受限 CLI 工具（`scripts/backup_hub.py`），支持 SQLite 在线备份、SHA-256 校验与只读状态清单输出；恢复状态库时自动合并已有撤销记录，防止旧快照重新激活已撤销的令牌。
+
+## 架构与安全边界
+
+```text
+Browser (HTTPS + Session Cookie) ──┐
+                                   ▼
+AI Agents (HTTPS + Bearer Token) ─► Memory Hub (FastAPI + Vue 3 + SQLite)
+                                      ├── MCP 写入/检索 ──► Basic Memory 1.1.0 (Streamable HTTP)
+                                      └── 只读统计/图谱 ──► PostgreSQL 17 + pgvector (bm_reader)
+```
+
+| 组件 | 职责 | 安全与数据边界 |
+| --- | --- | --- |
+| **前端**（Vue 3、Lucide、Cytoscape.js、markdown-it、DOMPurify） | 概览、记忆库、知识图谱、项目管理、访问令牌与审计 | 管理员使用 `Secure; HttpOnly; SameSite=Strict` 会话 Cookie（8 小时到期，重启失效） |
+| **后端网关**（FastAPI、FastMCP、HTTPX） | 登录鉴权、项目级 MCP 代理、审计记录、只读备份清单 | 仅转发白名单工具与控制方法，绝不向上游透传客户端凭据 |
+| **只读数据库池**（asyncpg） | 列表、统计与图谱关系查询 | 默认启用 `default_transaction_read_only=on` 与服务端叶证书固定验证 |
+| **本地状态库**（SQLite） | 令牌摘要、授权范围、审计日志与管理员会话 | 持久化于独立目录；容器以 UID `1000`、只读根文件系统运行，无宿主机管理权限 |
+
+## 快速开始（Docker Compose）
+
+### 1. 前置条件
+
+- 已运行可访问的 **Basic Memory 1.1.0**（Streamable HTTP）以及 **PostgreSQL 17 + pgvector**。
+- 在 PostgreSQL 中准备只读角色 `bm_reader`（数据库示例名 `basic_memory`）：
+
+```sql
+GRANT USAGE ON SCHEMA public TO bm_reader;
+GRANT SELECT ON TABLE public.project, public.entity, public.relation, public.search_vector_embeddings TO bm_reader;
+```
+
+> 若暂未授予 `relation` 表权限，除「知识图谱」外的全部功能仍可正常运行。
+
+### 2. 准备配置文件与密钥
+
+```bash
+cp compose.example.yaml compose.yaml
+mkdir -p data secrets
+```
+
+确保 `data/` 和 `secrets/` 仅允许容器 UID `1000` 与管理员访问，并将以下文件放入 `secrets/`（**切勿提交到 Git**）：
+
+| 文件 | 说明 |
+| --- | --- |
+| `admin` | 高熵随机管理员密码（至少 20 个字符，建议 `openssl rand -hex 32`） |
+| `reader` | PostgreSQL 只读角色 `bm_reader` 的密码 |
+| `pg.crt` | PostgreSQL 服务端叶证书 PEM，用于固定 TLS 验证（轮换时同步更新） |
+| `server.crt`、`server.key` | Memory Hub 的 HTTPS 证书链及私钥 |
+
+### 3. 设置环境变量并启动
+
+在本地 `compose.yaml` 或 `.env` 中配置：
+
+- `BM_NETWORK`：现有 Basic Memory 所在的外部 Docker 网络名
+- `PUBLIC_HOSTS`：允许访问的 HTTPS `主机:端口`（小写，逗号分隔）
+- `ALLOW_NETS`：容器实际看到的来源网段 CIDR（逗号分隔）
+- `MCP_URL` / `PGHOST`：内部网络中的上游 Basic Memory 与 PostgreSQL 地址
+- `BACKUP_STATUS_FILE`（可选）：只读备份状态清单路径，默认 `/state/backup-status.json`
+
+启动服务：
+
+```bash
+docker compose up -d --build
+```
+
+打开对应的 HTTPS 地址登录控制台，先验证概览、精确路径读取与知识图谱，再为各 Agent 签发令牌。
+
+## Agent MCP 接入与项目级权限
+
+每个 Agent 应使用在「访问令牌」页面单独签发的 Bearer 令牌接入：
+
+- **接入地址**：`https://<host>:8444/mcp`
+- **传输协议**：Streamable HTTP（不支持独立常驻 GET 事件流）
+- **认证方式**：`Authorization: Bearer <token>`（建议通过密钥管理器或受控环境变量注入）
+
+权限与隔离规则：
+
+- **默认最小权限**：新建令牌默认选择「限定指定项目」和「只读」，有效期 1–365 天；确需修改时再授予「读写及删除」。
+- **严格隔离**：服务端校验 `project`、`projects`、`all_projects`、`destination_project` 以及 `<project>/path`、`memory://`、`..` 路径穿越；无法通过代理创建或删除项目。
+- **V1.0 平滑迁移**：从 V1.0 升级后，存量令牌默认保持「旧版全部项目」并在界面显著标注差异，便于逐个替换为限定项目的新令牌后再撤销旧令牌。
 
 ## 备份与恢复
 
-仓库提供独立运行的受限脚本 `scripts/backup_hub.py`（在宿主机或独立维护任务中运行，网页容器不持有宿主机权限）：
+网页容器本身不持有宿主机管理权限。请通过宿主机定时任务或独立维护脚本运行仓库内置的受限工具 `scripts/backup_hub.py`：
 
-- `python3 scripts/backup_hub.py backup --state-db ./data/hub.db --notes-dir <notes> --out-dir <bundle> --status-file ./data/backup-status.json`：使用 SQLite 在线备份 API 备份管理状态，计算笔记与产物 SHA-256 校验值，并原子更新只读状态清单供概览页展示。
-- `python3 scripts/backup_hub.py verify --bundle <bundle>`：校验清单中所有文件与 SQLite 完整性。
-- `python3 scripts/backup_hub.py restore --bundle <bundle> --state-db ./data/hub.db [--notes-dir <notes>] [--preserve-revocations-from <current_hub.db>]`：恢复状态库与笔记，并自动合并已有或指定的撤销记录，防止恢复旧快照后重新启用已撤销的令牌。
+```bash
+# 1. 创建一致性备份并更新控制台只读状态清单
+python3 scripts/backup_hub.py backup \
+  --state-db ./data/hub.db \
+  --notes-dir /path/to/notes \
+  --out-dir /path/to/backup-bundle \
+  --status-file ./data/backup-status.json
 
-## Docker 部署
+# 2. 校验备份包内所有 SHA-256 校验值与 SQLite 完整性
+python3 scripts/backup_hub.py verify --bundle /path/to/backup-bundle
 
-1. 准备可访问的 Basic Memory 1.1.0 Streamable HTTP 服务、PostgreSQL 17 和 pgvector。示例使用数据库 `basic_memory`、角色 `bm_reader`，需要 public schema 的 `USAGE` 和 `project`、`entity`、`relation`、`search_vector_embeddings` 的 `SELECT`（若暂未授权 `relation`，除知识图谱外其余功能仍可正常运行）。上游 MCP 应允许创建项目，并将 `PROJECT_ROOT` 所在目录持久化。
-2. 复制 `compose.example.yaml` 为本地 `compose.yaml`，设置 `BM_NETWORK`、`PUBLIC_HOSTS`（小写主机名及端口，逗号分隔）和 `ALLOW_NETS`（容器实际看到的来源 CIDR，逗号分隔）。确认 `MCP_URL` 和 `PGHOST` 对应网络内的服务。可选设置 `BACKUP_STATUS_FILE`（默认 `/state/backup-status.json`）。默认只发布到宿主机回环地址，按需绑定私网地址。转发器或 Docker NAT 可能改变源 IP，需在转发前另设访问限制。使用单进程运行。
-3. 创建 `data/` 和 `secrets/`，仅允许容器 UID 1000 及管理员访问。`data/` 需可写。将以下文件放入 `secrets/`，不要提交到仓库。
-
-| 文件 | 用途 |
-| --- | --- |
-| admin | 高熵随机管理密码，建议使用 `openssl rand -hex 32` 生成，最少 20 个字符 |
-| reader | 只读数据库角色密码 |
-| pg.crt | PostgreSQL 的实际服务端叶证书 PEM，用于固定验证，轮换时同步更新 |
-| server.crt、server.key | HTTPS 证书链与对应私钥 |
-
-4. 执行 `docker compose up -d --build`。打开 HTTPS 地址登录。验证服务状态、精确路径读取与项目隔离，再为 Agent 创建令牌。更换管理密码时更新 `admin` 文件并重启服务。备份时单独保护 `data/`、`secrets/` 和上游项目数据。
+# 3. 恢复状态库与笔记（自动保留已有撤销记录，防止旧快照复活已撤销令牌）
+python3 scripts/backup_hub.py restore \
+  --bundle /path/to/backup-bundle \
+  --state-db ./data/hub.db \
+  --notes-dir /path/to/notes \
+  --preserve-revocations-from /path/to/current-hub.db
+```
 
 ## 开发与测试
 
-使用 Node 22、Python 3.13。执行 `npm ci && npm run build` 和 `pip install -r requirements.txt`。后端从当前工作目录加载 `dist/`。Dockerfile 包含前端构建和 Python 依赖安装步骤。生产环境默认强制验证数据库 TLS。
+要求 **Node 22+** 和 **Python 3.13+**。
 
-- 单元测试与 API 测试：`pytest -v`（覆盖项目隔离、跨项目路径防护、审计脱敏与清理、图谱构建与防撤销复活恢复）。
-- `tests/integration.py` 是真实写入测试，**只用于隔离的临时数据库和 Basic Memory 实例**。准备 `TEST_URL`、`TEST_CA`（PEM 文件路径）、`TEST_PASSWORD_FILE`（测试管理密码路径），设置 `DISPOSABLE_TEST=YES` 后运行 `python tests/integration.py`。测试会创建独立双项目和临时令牌，验证项目隔离、审计与图谱接口，应在完成后移除整个测试环境。仅在完全隔离的临时网络中可设置 `LAB_PLAINTEXT_DB=1`。跨语言用例使用多语言 MiniLM。
+```bash
+# 安装依赖并构建前端（产物输出到 dist/）
+npm ci && npm run build
+pip install -r requirements.txt pytest
+
+# 运行单元测试与 API 测试（项目隔离、审计脱敏、图谱与防复活恢复）
+PYTHONPATH=. pytest -v
+```
+
+### 集成测试（仅限隔离环境）
+
+`tests/integration.py` 会执行真实写入与删除，**严禁指向生产环境**。在完全隔离的临时测试栈中设置环境变量后运行：
+
+```bash
+DISPOSABLE_TEST=YES \
+TEST_URL=https://127.0.0.1:8444 \
+TEST_CA=/path/to/test-ca.crt \
+TEST_PASSWORD_FILE=/path/to/test-admin-password \
+python3 tests/integration.py
+```
+
+## 开发路线图
+
+详细分阶段设计、取舍与验收标准见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)：
+
+- **V1.0**（已实现）：基础 Web 控制台、Markdown 安全编辑预览、全文/混合/向量检索、独立 Agent 令牌与撤销。
+- **V1.1**（已实现）：项目级权限隔离、脱敏审计与统计、Cytoscape.js 知识图谱、只读备份状态与防撤销复活恢复。
+- **V2.0**（规划中）：版本历史与并发安全回滚、基于向量的重复检测与合并建议、孤立与过期内容复核清单。
+
+## 许可证
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**（SPDX 标识：`LicenseRef-MITNC-1.1`），属于 Source-Available 许可证（非 OSI 开源许可证）。对所有非排除方（non-Excluded Parties）免费授予使用、复制、修改、分发与商业使用的权利，同时保留文本与数据挖掘（TDM）权利并排除符合特定行为条件的实体。完整条款见 [LICENSE](LICENSE)。
