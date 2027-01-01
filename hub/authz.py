@@ -255,6 +255,7 @@ def filter_project_list_response(
         "id": req_id,
         "result": {
             "content": [{"type": "text", "text": text}],
+            "structuredContent": {"result": text},
             "isError": False,
         },
     }

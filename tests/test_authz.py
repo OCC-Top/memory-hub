@@ -158,9 +158,12 @@ def test_unknown_tool_and_read_scope_write_attempt():
 
 def test_filter_project_list_response_hides_unauthorized_projects():
     resp_json = filter_project_list_response(PROJECTS, KEY_ALPHA_READ, "json", 1)
-    data = json.loads(resp_json["result"]["content"][0]["text"])
+    text_json = resp_json["result"]["content"][0]["text"]
+    assert resp_json["result"]["structuredContent"] == {"result": text_json}
+    data = json.loads(text_json)
     assert [p["name"] for p in data["projects"]] == ["alpha"]
 
     resp_text = filter_project_list_response(PROJECTS, KEY_BETA_GAMMA_READ, None, 2)
     text = resp_text["result"]["content"][0]["text"]
+    assert resp_text["result"]["structuredContent"] == {"result": text}
     assert "beta" in text and "gamma" in text and "alpha" not in text
