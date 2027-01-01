@@ -21,6 +21,7 @@ services:
       MCP_URL: http://memory:8000/mcp
       PGHOST: db
       PROJECT_ROOT: /state/hub-projects
+      BACKUP_STATUS_FILE: /state/backup-status.json
     networks: [frontend, backend]
 networks:
   frontend: {}
