@@ -1,0 +1,385 @@
+"""SQLite state store: agents, sessions, audit logs, retention, and revocation-safe restore."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class HubStore:
+    def __init__(self, db_path: str | Path, *, clear_sessions: bool = True):
+        self.db_path = str(db_path)
+        self.db = sqlite3.connect(
+            self.db_path, isolation_level=None, check_same_thread=False
+        )
+        self.db.row_factory = sqlite3.Row
+        self._init_schema(clear_sessions=clear_sessions)
+
+    def close(self) -> None:
+        self.db.close()
+
+    def _init_schema(self, *, clear_sessions: bool) -> None:
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS agents(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                prefix TEXT NOT NULL,
+                digest TEXT UNIQUE NOT NULL,
+                scope TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                expires INTEGER NOT NULL,
+                revoked INTEGER,
+                used INTEGER,
+                calls INTEGER DEFAULT 0,
+                project_mode TEXT NOT NULL DEFAULT 'all',
+                allowed_projects TEXT NOT NULL DEFAULT '[]',
+                legacy_all_projects INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS sessions(
+                digest TEXT PRIMARY KEY,
+                expires INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_logs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                agent_id INTEGER,
+                tool TEXT NOT NULL,
+                project TEXT,
+                outcome TEXT NOT NULL,
+                reason TEXT,
+                duration_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS ix_audit_logs_ts ON audit_logs(ts);
+            CREATE INDEX IF NOT EXISTS ix_audit_logs_agent_id ON audit_logs(agent_id);
+            CREATE TABLE IF NOT EXISTS settings(
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        cols = {
+            row["name"]
+            for row in self.db.execute("PRAGMA table_info(agents)").fetchall()
+        }
+        migrated_from_v1 = False
+        if "project_mode" not in cols:
+            self.db.execute(
+                "ALTER TABLE agents ADD COLUMN project_mode TEXT NOT NULL DEFAULT 'all'"
+            )
+            migrated_from_v1 = True
+        if "allowed_projects" not in cols:
+            self.db.execute(
+                "ALTER TABLE agents ADD COLUMN allowed_projects TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "legacy_all_projects" not in cols:
+            self.db.execute(
+                "ALTER TABLE agents ADD COLUMN legacy_all_projects INTEGER NOT NULL DEFAULT 0"
+            )
+            migrated_from_v1 = True
+        if migrated_from_v1:
+            self.db.execute(
+                "UPDATE agents SET legacy_all_projects=1 WHERE project_mode='all'"
+            )
+        if clear_sessions:
+            self.db.execute("DELETE FROM sessions")
+
+    # --- Sessions ---
+
+    def create_session(self, ttl_seconds: int = 28800) -> str:
+        token = secrets.token_urlsafe(36)
+        ts = now()
+        self.db.execute("DELETE FROM sessions WHERE expires<=?", (ts,))
+        self.db.execute(
+            "INSERT INTO sessions(digest, expires) VALUES(?, ?)",
+            (digest(token), ts + ttl_seconds),
+        )
+        return token
+
+    def verify_session(self, token: str) -> bool:
+        if not token:
+            return False
+        row = self.db.execute(
+            "SELECT 1 FROM sessions WHERE digest=? AND expires>?",
+            (digest(token), now()),
+        ).fetchone()
+        return row is not None
+
+    def delete_session(self, token: str) -> None:
+        if not token:
+            return
+        self.db.execute("DELETE FROM sessions WHERE digest=?", (digest(token),))
+
+    # --- Agent Keys ---
+
+    @staticmethod
+    def _decode_projects(raw: str | None) -> list[str]:
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+        return [str(x) for x in parsed if isinstance(x, str) and x]
+
+    def issue_key(
+        self,
+        name: str,
+        scope: str,
+        days: int,
+        project_mode: str = "scoped",
+        allowed_projects: list[str] | None = None,
+    ) -> dict:
+        if project_mode not in ("all", "scoped"):
+            raise ValueError("Invalid project_mode")
+        projects: list[str] = []
+        if project_mode == "scoped":
+            projects = list(
+                dict.fromkeys(
+                    p.strip()
+                    for p in (allowed_projects or [])
+                    if isinstance(p, str) and p.strip()
+                )
+            )
+            if not projects:
+                raise ValueError("Scoped key requires at least one allowed project")
+        token = "mh_" + secrets.token_urlsafe(32)
+        ts = now()
+        cur = self.db.execute(
+            """
+            INSERT INTO agents(
+                name, prefix, digest, scope, created, expires,
+                project_mode, allowed_projects, legacy_all_projects
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                name,
+                token[:10],
+                digest(token),
+                scope,
+                ts,
+                ts + 86400 * days,
+                project_mode,
+                json.dumps(projects, ensure_ascii=False),
+            ),
+        )
+        return {"id": cur.lastrowid, "token": token}
+
+    def list_keys(self) -> list[dict]:
+        rows = self.db.execute(
+            """
+            SELECT id, name, prefix, scope, created, expires, revoked, used, calls,
+                   project_mode, allowed_projects, legacy_all_projects
+            FROM agents ORDER BY id DESC
+            """
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["allowed_projects"] = self._decode_projects(item["allowed_projects"])
+            item["legacy_all_projects"] = bool(item["legacy_all_projects"])
+            result.append(item)
+        return result
+
+    def authenticate_key(self, token: str) -> dict | None:
+        if not token:
+            return None
+        row = self.db.execute(
+            """
+            SELECT id, name, scope, project_mode, allowed_projects, legacy_all_projects
+            FROM agents
+            WHERE digest=? AND revoked IS NULL AND expires>?
+            """,
+            (digest(token), now()),
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["allowed_projects"] = self._decode_projects(item["allowed_projects"])
+        item["legacy_all_projects"] = bool(item["legacy_all_projects"])
+        return item
+
+    def revoke_key(self, key_id: int) -> None:
+        self.db.execute(
+            "UPDATE agents SET revoked=? WHERE id=? AND revoked IS NULL",
+            (now(), key_id),
+        )
+
+    def record_call(self, key_id: int) -> None:
+        self.db.execute(
+            "UPDATE agents SET calls=calls+1, used=? WHERE id=?",
+            (now(), key_id),
+        )
+
+    # --- Audit Logs & Stats ---
+
+    def log_audit(
+        self,
+        agent_id: int | None,
+        tool: str,
+        project: str | None,
+        outcome: str,
+        reason: str | None,
+        duration_ms: int,
+        *,
+        ts: int | None = None,
+    ) -> None:
+        if outcome not in ("ok", "denied", "upstream_error"):
+            raise ValueError("Invalid audit outcome")
+        clean_reason = (reason or "")[:64] or None
+        clean_tool = (tool or "unknown")[:64]
+        clean_project = (project or "")[:256] or None
+        self.db.execute(
+            """
+            INSERT INTO audit_logs(ts, agent_id, tool, project, outcome, reason, duration_ms)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts if ts is not None else now(),
+                agent_id,
+                clean_tool,
+                clean_project,
+                outcome,
+                clean_reason,
+                max(0, int(duration_ms)),
+            ),
+        )
+
+    def query_audit(
+        self,
+        *,
+        agent_id: int | None = None,
+        tool: str | None = None,
+        project: str | None = None,
+        outcome: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        clauses = []
+        params: list = []
+        if agent_id is not None:
+            clauses.append("l.agent_id = ?")
+            params.append(agent_id)
+        if tool:
+            clauses.append("l.tool = ?")
+            params.append(tool)
+        if project:
+            clauses.append("l.project = ?")
+            params.append(project)
+        if outcome:
+            clauses.append("l.outcome = ?")
+            params.append(outcome)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        safe_limit = max(1, min(int(limit), 1000))
+        safe_offset = max(0, int(offset))
+        rows = self.db.execute(
+            f"""
+            SELECT l.id, l.ts, l.agent_id, a.name AS agent_name, a.prefix AS agent_prefix,
+                   l.tool, l.project, l.outcome, l.reason, l.duration_ms
+            FROM audit_logs l
+            LEFT JOIN agents a ON a.id = l.agent_id
+            {where}
+            ORDER BY l.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*params, safe_limit, safe_offset),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def audit_stats(self) -> dict[int, dict]:
+        rows = self.db.execute(
+            """
+            SELECT agent_id,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN outcome='ok' THEN 1 ELSE 0 END) AS ok,
+                   SUM(CASE WHEN outcome='denied' THEN 1 ELSE 0 END) AS denied,
+                   SUM(CASE WHEN outcome='upstream_error' THEN 1 ELSE 0 END) AS upstream_error,
+                   CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_ms,
+                   MAX(ts) AS last_ts
+            FROM audit_logs
+            WHERE agent_id IS NOT NULL
+            GROUP BY agent_id
+            """
+        ).fetchall()
+        return {
+            int(row["agent_id"]): {
+                "total": int(row["total"] or 0),
+                "ok": int(row["ok"] or 0),
+                "denied": int(row["denied"] or 0),
+                "upstream_error": int(row["upstream_error"] or 0),
+                "avg_ms": int(row["avg_ms"] or 0),
+                "last_ts": row["last_ts"],
+            }
+            for row in rows
+        }
+
+    def get_retention_days(self) -> int:
+        row = self.db.execute(
+            "SELECT value FROM settings WHERE key='audit_retention_days'"
+        ).fetchone()
+        if not row:
+            return 90
+        try:
+            val = int(row["value"])
+            return max(1, min(val, 365))
+        except ValueError:
+            return 90
+
+    def set_retention_days(self, days: int) -> int:
+        val = max(1, min(int(days), 365))
+        self.db.execute(
+            "INSERT INTO settings(key, value) VALUES('audit_retention_days', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(val),),
+        )
+        return val
+
+    def prune_audit(self, days: int | None = None) -> int:
+        keep_days = self.get_retention_days() if days is None else max(1, min(int(days), 365))
+        cutoff = now() - keep_days * 86400
+        cur = self.db.execute("DELETE FROM audit_logs WHERE ts < ?", (cutoff,))
+        return int(cur.rowcount or 0)
+
+
+def merge_revocations_into(target_db_path: str | Path, source_db_path: str | Path) -> int:
+    """Ensure any token revoked in source_db_path stays revoked in target_db_path.
+
+    Returns the number of token rows in target_db_path updated to revoked.
+    """
+    src = sqlite3.connect(str(source_db_path))
+    dst = sqlite3.connect(str(target_db_path), isolation_level=None)
+    try:
+        revoked_rows = src.execute(
+            "SELECT digest, revoked FROM agents WHERE revoked IS NOT NULL"
+        ).fetchall()
+        updated = 0
+        for tok_digest, rev_ts in revoked_rows:
+            cur = dst.execute(
+                """
+                UPDATE agents
+                SET revoked = CASE
+                    WHEN revoked IS NULL THEN ?
+                    WHEN revoked > ? THEN ?
+                    ELSE revoked
+                END
+                WHERE digest = ? AND (revoked IS NULL OR revoked > ?)
+                """,
+                (rev_ts, rev_ts, rev_ts, tok_digest, rev_ts),
+            )
+            updated += int(cur.rowcount or 0)
+        return updated
+    finally:
+        src.close()
+        dst.close()
