@@ -1,0 +1,234 @@
+"""API & MCP gateway tests for Memory Hub V1.1 using mocked upstream & PG pool."""
+
+import importlib
+import json
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+
+class FakePool:
+    def __init__(self, *, deny_relation: bool = False):
+        self.deny_relation = deny_relation
+        self.projects = [
+            {"id": 1, "name": "alpha", "external_id": "ext-alpha", "is_default": True},
+            {"id": 2, "name": "beta", "external_id": "ext-beta", "is_default": False},
+        ]
+        self.entities = [
+            {"id": 10, "title": "A1", "file_path": "a1.md", "permalink": "a1", "updated_at": "2027-01-01"},
+            {"id": 11, "title": "A2", "file_path": "a2.md", "permalink": "a2", "updated_at": "2027-01-01"},
+            {"id": 12, "title": "Solo", "file_path": "solo.md", "permalink": "solo", "updated_at": "2027-01-01"},
+        ]
+        self.relations = [
+            {"id": 1, "from_id": 10, "to_id": 11, "to_name": "A2", "relation_type": "links_to"},
+            {"id": 2, "from_id": 11, "to_id": 10, "to_name": "A1", "relation_type": "links_to"},
+            {"id": 3, "from_id": 10, "to_id": None, "to_name": "Ghost", "relation_type": "links_to"},
+        ]
+
+    async def fetch(self, sql, *args):
+        q = " ".join(sql.split()).lower()
+        if "from project" in q and "external_id" in q and "is_default" in q:
+            return self.projects
+        if "from entity e" in q:
+            return self.entities
+        if "from relation r" in q:
+            if self.deny_relation:
+                raise PermissionError("permission denied for table relation")
+            return self.relations
+        return []
+
+
+class FakeHttp:
+    def __init__(self):
+        self.forwarded: list[dict] = []
+
+    async def request(self, method, url, json=None, headers=None):
+        self.forwarded.append({"method": method, "json": json, "headers": headers})
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": (json or {}).get("id", 1),
+                "result": {"content": [{"type": "text", "text": "ok"}]},
+            },
+            headers={"content-type": "application/json"},
+        )
+
+
+@pytest.fixture
+def hub_client(tmp_path, monkeypatch):
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "admin").write_text("a" * 32, encoding="utf-8")
+    (cfg / "reader").write_text("reader-pass", encoding="utf-8")
+    status_file = tmp_path / "backup-status.json"
+    status_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "last_success_at": 1798810000,
+                "verified": True,
+                "verified_at": 1798810010,
+                "coverage": ["hub_state", "notes", "postgres"],
+                "checksums": {"hub.db": "sha256:123"},
+                "notes_count": 3,
+                "revoked_tokens_count": 0,
+                "note": "nightly ok",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("CONFIG", str(cfg))
+    monkeypatch.setenv("STATE_DB", str(tmp_path / "hub.db"))
+    monkeypatch.setenv("BACKUP_STATUS_FILE", str(status_file))
+    monkeypatch.setenv("PUBLIC_HOSTS", "testserver")
+    monkeypatch.setenv("ALLOW_NETS", "127.0.0.1/32")
+    monkeypatch.setenv("LAB_PLAINTEXT_DB", "1")
+
+    sys.modules.pop("app", None)
+    app_mod = importlib.import_module("app")
+    fake_pool = FakePool()
+    fake_http = FakeHttp()
+    app_mod.app.state.pool = fake_pool
+    app_mod.app.state.http = fake_http
+
+    client = TestClient(
+        app_mod.app, base_url="https://testserver", client=("127.0.0.1", 50000)
+    )
+    r = client.post("/api/login", json={"password": "a" * 32})
+    assert r.status_code == 200
+    return client, app_mod, fake_pool, fake_http
+
+
+def test_scoped_mcp_authz_and_audit_flow(hub_client):
+    client, app_mod, fake_pool, fake_http = hub_client
+
+    # Issue scoped read key for alpha only
+    r = client.post(
+        "/api/keys",
+        json={
+            "name": "alpha-agent",
+            "scope": "read",
+            "days": 7,
+            "project_mode": "scoped",
+            "allowed_projects": ["ext-alpha"],
+        },
+    )
+    assert r.status_code == 200
+    token = r.json()["token"]
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # 1. bm_project_list only exposes alpha
+    r = client.post(
+        "/mcp",
+        headers=auth,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "bm_project_list", "arguments": {"output_format": "json"}},
+        },
+    )
+    assert r.status_code == 200
+    listed = json.loads(r.json()["result"]["content"][0]["text"])
+    assert [p["name"] for p in listed["projects"]] == ["alpha"]
+
+    # 2. Authorized read on alpha succeeds
+    r = client.post(
+        "/mcp",
+        headers=auth,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "bm_read",
+                "arguments": {"project": "ext-alpha", "identifier": "a1.md"},
+            },
+        },
+    )
+    assert r.status_code == 200
+    assert fake_http.forwarded[-1]["json"]["params"]["arguments"]["project"] == "alpha"
+
+    # 3. Unauthorized read on beta is denied (403)
+    secret_marker = "TOP_SECRET_NOTE_BODY_SHOULD_NOT_BE_LOGGED"
+    r = client.post(
+        "/mcp",
+        headers=auth,
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "bm_read",
+                "arguments": {"project": "beta", "identifier": secret_marker},
+            },
+        },
+    )
+    assert r.status_code == 403
+
+    # 3b. Global bm_search (all_projects=True) is rewritten to authorized projects only
+    r = client.post(
+        "/mcp",
+        headers=auth,
+        json={
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "bm_search",
+                "arguments": {"query": "test", "all_projects": True},
+            },
+        },
+    )
+    assert r.status_code == 200
+    rewritten = fake_http.forwarded[-1]["json"]["params"]["arguments"]
+    assert rewritten["all_projects"] is False
+    assert rewritten["projects"] == ["alpha"]
+
+    # 4. Audit logs record both ok and denied without leaking secrets or bodies
+    audit = client.get("/api/audit").json()
+    assert len(audit["rows"]) == 4
+    outcomes = {row["outcome"] for row in audit["rows"]}
+    assert outcomes == {"ok", "denied"}
+    assert token not in json.dumps(audit)
+    assert secret_marker not in json.dumps(audit)
+
+    # 5. CSV export works and contains no secret
+    csv_resp = client.get("/api/audit/export?format=csv")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+    assert "bm_read" in csv_resp.text
+    assert token not in csv_resp.text
+
+    # 6. Prune & retention update
+    prune_resp = client.post("/api/audit/prune", json={"days": 30, "save_default": True})
+    assert prune_resp.status_code == 200
+    assert prune_resp.json()["retention_days"] == 30
+
+
+def test_graph_and_backup_endpoints(hub_client):
+    client, app_mod, fake_pool, _ = hub_client
+
+    g = client.get("/api/graph?project=alpha&limit=50")
+    assert g.status_code == 200
+    body = g.json()
+    assert body["stats"]["bidirectional_pairs"] == 1
+    assert body["stats"]["isolated_notes"] == 1
+    assert body["stats"]["broken_links"] == 1
+
+    # Graceful 503 if bm_reader lacks relation SELECT
+    fake_pool.deny_relation = True
+    g_denied = client.get("/api/graph?project=alpha")
+    assert g_denied.status_code == 503
+    assert "relation" in g_denied.json()["detail"]
+
+    # Backup status endpoint
+    b = client.get("/api/backup")
+    assert b.status_code == 200
+    assert b.json()["verified"] is True
+    assert b.json()["coverage"] == ["hub_state", "notes", "postgres"]

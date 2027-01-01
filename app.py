@@ -1,11 +1,13 @@
 """Memory Hub: one administrator, Basic Memory MCP, read-only pgvector metrics."""
 
-import hashlib
+from __future__ import annotations
+
+import csv
+import io
 import ipaddress
 import json
 import os
 import secrets
-import sqlite3
 import ssl
 import time
 from collections import defaultdict, deque
@@ -17,15 +19,28 @@ import asyncpg
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from hub.authz import (
+    CONTROL,
+    READ,
+    WRITE,
+    AuthzError,
+    authorize_tool_call,
+    filter_project_list_response,
+)
+from hub.backup import read_backup_status
+from hub.graph import GraphPermissionError, fetch_project_graph
+from hub.store import HubStore, now
+
 os.umask(0o077)
 config = Path(os.getenv("CONFIG", "/config"))
 upstream = os.getenv("MCP_URL", "http://memory:8000/mcp")
+backup_status_file = Path(os.getenv("BACKUP_STATUS_FILE", "/state/backup-status.json"))
 networks = [
     ipaddress.ip_network(n) for n in os.getenv("ALLOW_NETS", "127.0.0.1/32").split(",")
 ]
@@ -35,30 +50,9 @@ if len(admin) < 20:
     raise RuntimeError(
         "Provide a random administrator password of at least 20 characters"
     )
-db = sqlite3.connect(os.getenv("STATE_DB", "/state/hub.db"), isolation_level=None)
-db.row_factory = sqlite3.Row
-db.executescript("""
-CREATE TABLE IF NOT EXISTS agents(
- id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, prefix TEXT NOT NULL,
- digest TEXT UNIQUE NOT NULL, scope TEXT NOT NULL, created INTEGER NOT NULL,
- expires INTEGER NOT NULL, revoked INTEGER, used INTEGER, calls INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY, expires INTEGER NOT NULL);
-DELETE FROM sessions;
-""")
+store = HubStore(os.getenv("STATE_DB", "/state/hub.db"))
 failures = defaultdict(deque)
-bindings = {}
-
-
-def now():
-    return int(time.time())
-
-
-def digest(value):
-    return hashlib.sha256(value.encode()).hexdigest()
-
-
-def one(sql, *args):
-    return db.execute(sql, args).fetchone()
+bindings: dict[str, tuple[int, int]] = {}
 
 
 @asynccontextmanager
@@ -91,7 +85,7 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
-def error(status, msg):
+def error(status: int, msg: str):
     return JSONResponse({"detail": msg}, status)
 
 
@@ -111,11 +105,7 @@ async def access(r: Request, call_next):
         if not size.isdecimal() or len(size) > 9 or int(size) > 4 * 1024 * 1024:
             return error(413, "请求过大或缺少长度")
     if path.startswith("/api/") and path != "/api/login":
-        if not one(
-            "SELECT 1 FROM sessions WHERE digest=? AND expires>?",
-            digest(r.cookies.get("__Host-hub", "")),
-            now(),
-        ):
+        if not store.verify_session(r.cookies.get("__Host-hub", "")):
             return error(401, "请重新登录")
     response = await call_next(r)
     response.headers.update(
@@ -154,9 +144,7 @@ async def login(data: Login, r: Request, response: Response):
         attempts.append(now())
         raise HTTPException(401, "管理密码不正确")
     attempts.clear()
-    session = secrets.token_urlsafe(36)
-    db.execute("DELETE FROM sessions WHERE expires<=?", (now(),))
-    db.execute("INSERT INTO sessions VALUES(?,?)", (digest(session), now() + 28800))
+    session = store.create_session(28800)
     response.set_cookie(
         "__Host-hub",
         session,
@@ -170,14 +158,12 @@ async def login(data: Login, r: Request, response: Response):
 
 @app.post("/api/logout")
 async def logout(r: Request, response: Response):
-    db.execute(
-        "DELETE FROM sessions WHERE digest=?", (digest(r.cookies["__Host-hub"]),)
-    )
+    store.delete_session(r.cookies.get("__Host-hub", ""))
     response.delete_cookie("__Host-hub", secure=True, httponly=True, samesite="strict")
     return {"ok": True}
 
 
-async def bm(tool, **kwargs):
+async def bm(tool: str, **kwargs):
     async with Client(upstream, timeout=90) as client:
         try:
             result = await client.call_tool(
@@ -201,19 +187,42 @@ async def bm(tool, **kwargs):
             raise HTTPException(502, "Basic Memory 返回格式异常") from None
 
 
+async def active_projects(pool) -> list[dict]:
+    rows = await pool.fetch(
+        """
+        SELECT id, name, external_id, COALESCE(is_default, false) AS is_default
+        FROM project
+        WHERE is_active
+        ORDER BY id ASC
+        """
+    )
+    return [dict(r) for r in rows]
+
+
 @app.get("/api/status")
 async def status():
     pool = app.state.pool
     projects = await bm("project_list")
-    rows = await pool.fetch("""SELECT p.name, count(e.id) AS notes, max(e.updated_at) AS updated
-        FROM project p LEFT JOIN entity e ON p.id=e.project_id WHERE p.is_active GROUP BY p.name""")
+    rows = await pool.fetch(
+        """SELECT p.name, p.external_id, count(e.id) AS notes, max(e.updated_at) AS updated
+        FROM project p LEFT JOIN entity e ON p.id=e.project_id WHERE p.is_active
+        GROUP BY p.name, p.external_id"""
+    )
     counts = {x["name"]: dict(x) for x in rows}
-    metrics = await pool.fetchrow("""SELECT count(*) AS vectors, max(embedding_dims) AS dimensions,
+    metrics = await pool.fetchrow(
+        """SELECT count(*) AS vectors, max(embedding_dims) AS dimensions,
         current_setting('server_version') AS pg, (SELECT extversion FROM pg_extension WHERE extname='vector') AS vector,
-        pg_database_size(current_database()) AS bytes FROM search_vector_embeddings""")
+        pg_database_size(current_database()) AS bytes FROM search_vector_embeddings"""
+    )
     return {
         "projects": [
-            {"name": p["name"], "default": p["is_default"], **counts.get(p["name"], {})}
+            {
+                "name": p["name"],
+                "default": p["is_default"],
+                "external_id": p.get("external_id")
+                or counts.get(p["name"], {}).get("external_id"),
+                **counts.get(p["name"], {}),
+            }
             for p in projects["projects"]
         ],
         "db": dict(metrics),
@@ -239,7 +248,7 @@ async def notes(project: str, page: int = 1):
     if page < 1:
         raise HTTPException(400)
     rows = await app.state.pool.fetch(
-        """SELECT e.file_path, e.title,e.updated_at,e.permalink
+        """SELECT e.file_path, e.title, e.updated_at, e.permalink
         FROM entity e JOIN project p ON e.project_id=p.id
         WHERE p.name=$1 AND lower(e.file_path) LIKE '%.md'
         ORDER BY e.updated_at DESC, e.id DESC LIMIT 51 OFFSET $2""",
@@ -310,72 +319,176 @@ class Key(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     scope: Literal["read", "write"]
     days: int = Field(ge=1, le=365)
+    project_mode: Literal["all", "scoped"] = "scoped"
+    allowed_projects: list[str] = Field(default_factory=list)
 
 
 @app.get("/api/keys")
 async def keys():
-    return [
-        dict(row)
-        for row in db.execute(
-            "SELECT id,name,prefix,scope,created,expires,revoked,used,calls FROM agents ORDER BY id DESC"
-        )
-    ]
+    projs = await active_projects(app.state.pool)
+    by_ext = {p["external_id"]: p["name"] for p in projs}
+    stats = store.audit_stats()
+    empty_stat = {
+        "total": 0,
+        "ok": 0,
+        "denied": 0,
+        "upstream_error": 0,
+        "avg_ms": 0,
+        "last_ts": None,
+    }
+    items = []
+    for k in store.list_keys():
+        k["allowed_project_names"] = [
+            by_ext.get(ext, ext) for ext in k["allowed_projects"]
+        ]
+        k["stats"] = stats.get(k["id"], empty_stat)
+        items.append(k)
+    return items
 
 
 @app.post("/api/keys")
 async def issue(item: Key):
-    token = "mh_" + secrets.token_urlsafe(32)
-    db.execute(
-        "INSERT INTO agents(name,prefix,digest,scope,created,expires) VALUES(?,?,?,?,?,?)",
-        (
-            item.name,
-            token[:10],
-            digest(token),
-            item.scope,
-            now(),
-            now() + 86400 * item.days,
-        ),
+    resolved_ext_ids: list[str] = []
+    if item.project_mode == "scoped":
+        projs = await active_projects(app.state.pool)
+        by_ext = {p["external_id"]: p["external_id"] for p in projs}
+        by_name = {p["name"]: p["external_id"] for p in projs}
+        for ref in item.allowed_projects:
+            ext = by_ext.get(ref) or by_name.get(ref)
+            if not ext:
+                raise HTTPException(400, "所选项目不存在")
+            if ext not in resolved_ext_ids:
+                resolved_ext_ids.append(ext)
+        if not resolved_ext_ids:
+            raise HTTPException(400, "限定项目模式下请至少选择一个项目")
+    issued = store.issue_key(
+        item.name,
+        item.scope,
+        item.days,
+        project_mode=item.project_mode,
+        allowed_projects=resolved_ext_ids,
     )
-    return {"token": token}
+    return {"token": issued["token"], "id": issued["id"]}
 
 
 @app.delete("/api/keys/{key}")
 async def revoke(key: int):
-    db.execute(
-        "UPDATE agents SET revoked=? WHERE id=? AND revoked IS NULL", (now(), key)
-    )
+    store.revoke_key(key)
     return {"ok": True}
 
 
-# Only forward explicitly supported JSON-RPC operations. Never send client credentials upstream.
-READ = {
-    "bm_read",
-    "bm_search",
-    "bm_list",
-    "bm_find",
-    "bm_recent",
-    "bm_context",
-    "bm_man",
-    "bm_project_list",
-}
-WRITE = {"bm_edit", "bm_write", "bm_delete", "bm_move"}
-CONTROL = {
-    "initialize",
-    "notifications/initialized",
-    "ping",
-    "tools/list",
-    "notifications/cancelled",
-}
+@app.get("/api/audit")
+async def audit_list(
+    agent_id: int | None = None,
+    tool: str | None = None,
+    project: str | None = None,
+    outcome: Literal["ok", "denied", "upstream_error"] | None = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    return {
+        "rows": store.query_audit(
+            agent_id=agent_id,
+            tool=tool,
+            project=project,
+            outcome=outcome,
+            limit=limit,
+            offset=offset,
+        ),
+        "retention_days": store.get_retention_days(),
+    }
+
+
+@app.get("/api/audit/stats")
+async def audit_stats():
+    return {
+        "by_agent": store.audit_stats(),
+        "retention_days": store.get_retention_days(),
+    }
+
+
+@app.get("/api/audit/export")
+async def audit_export(
+    format: Literal["json", "csv"] = "json",
+    agent_id: int | None = None,
+    tool: str | None = None,
+    project: str | None = None,
+    outcome: Literal["ok", "denied", "upstream_error"] | None = None,
+    limit: int = 1000,
+):
+    rows = store.query_audit(
+        agent_id=agent_id,
+        tool=tool,
+        project=project,
+        outcome=outcome,
+        limit=limit,
+        offset=0,
+    )
+    fields = [
+        "id",
+        "ts",
+        "agent_id",
+        "agent_name",
+        "agent_prefix",
+        "tool",
+        "project",
+        "outcome",
+        "reason",
+        "duration_ms",
+    ]
+    clean_rows = [{f: r.get(f) for f in fields} for r in rows]
+    if format == "csv":
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(clean_rows)
+        return PlainTextResponse(
+            buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="memory-hub-audit.csv"'
+            },
+        )
+    return JSONResponse(
+        {"rows": clean_rows},
+        headers={"Content-Disposition": 'attachment; filename="memory-hub-audit.json"'},
+    )
+
+
+class AuditPrune(BaseModel):
+    days: int | None = Field(default=None, ge=1, le=365)
+    save_default: bool = False
+
+
+@app.post("/api/audit/prune")
+async def audit_prune(item: AuditPrune):
+    if item.days is not None and item.save_default:
+        store.set_retention_days(item.days)
+    deleted = store.prune_audit(item.days)
+    return {"deleted": deleted, "retention_days": store.get_retention_days()}
+
+
+@app.get("/api/graph")
+async def graph(project: str, center: int | None = None, limit: int = 60):
+    try:
+        return await fetch_project_graph(
+            app.state.pool, project, center_id=center, limit=limit
+        )
+    except GraphPermissionError as exc:
+        raise HTTPException(503, str(exc)) from None
+
+
+@app.get("/api/backup")
+async def backup_status():
+    return read_backup_status(backup_status_file)
 
 
 @app.api_route("/mcp", methods=["POST", "DELETE"])
 async def mcp(r: Request):
+    t0 = time.monotonic()
     auth = r.headers.get("authorization", "")
-    key = one(
-        "SELECT id,scope FROM agents WHERE digest=? AND revoked IS NULL AND expires>?",
-        digest(auth[7:] if auth[:7].lower() == "bearer " else ""),
-        now(),
-    )
+    token = auth[7:] if auth[:7].lower() == "bearer " else ""
+    key = store.authenticate_key(token)
     if not key:
         return error(401, "令牌无效或已过期")
     sid = r.headers.get("mcp-session-id")
@@ -394,6 +507,9 @@ async def mcp(r: Request):
             headers[h] = r.headers[h]
     method = None
     body = None
+    tool_name = None
+    audit_project = None
+
     if r.method == "POST":
         try:
             body = await r.json()
@@ -401,22 +517,72 @@ async def mcp(r: Request):
             if not isinstance(method, str) or body.get("jsonrpc") != "2.0":
                 raise ValueError
             if method == "tools/call":
-                name = body["params"]["name"]
-                if name not in READ and not (key["scope"] == "write" and name in WRITE):
-                    return error(403, "无此工具权限")
-                db.execute(
-                    "UPDATE agents SET calls=calls+1,used=? WHERE id=?",
-                    (now(), key["id"]),
-                )
+                params = body["params"]
+                tool_name = params["name"]
+                projects = await active_projects(app.state.pool)
+                try:
+                    sanitized_args, audit_project = authorize_tool_call(
+                        key, tool_name, params.get("arguments"), projects
+                    )
+                except AuthzError as err:
+                    elapsed = int((time.monotonic() - t0) * 1000)
+                    store.log_audit(
+                        key["id"],
+                        str(tool_name),
+                        None,
+                        "denied",
+                        err.code,
+                        elapsed,
+                    )
+                    return error(err.status, err.message)
+
+                if tool_name == "bm_project_list":
+                    store.record_call(key["id"])
+                    elapsed = int((time.monotonic() - t0) * 1000)
+                    store.log_audit(
+                        key["id"], tool_name, None, "ok", None, elapsed
+                    )
+                    resp_body = filter_project_list_response(
+                        projects,
+                        key,
+                        sanitized_args.get("output_format"),
+                        body.get("id"),
+                    )
+                    resp_headers = {}
+                    if sid:
+                        resp_headers["mcp-session-id"] = sid
+                    return JSONResponse(resp_body, headers=resp_headers)
+
+                body["params"] = {**params, "arguments": sanitized_args}
+                store.record_call(key["id"])
             elif method not in CONTROL:
+                elapsed = int((time.monotonic() - t0) * 1000)
+                store.log_audit(
+                    key["id"], method, None, "denied", "method_forbidden", elapsed
+                )
                 return error(403, "不支持此方法")
         except (ValueError, TypeError, KeyError):
             return error(400, "无效的 MCP 请求")
     elif not sid:
         return error(400, "缺少会话标识")
-    upstream_response = await app.state.http.request(
-        r.method, upstream, json=body, headers=headers
-    )
+
+    try:
+        upstream_response = await app.state.http.request(
+            r.method, upstream, json=body, headers=headers
+        )
+    except httpx.HTTPError:
+        if method == "tools/call" and tool_name:
+            elapsed = int((time.monotonic() - t0) * 1000)
+            store.log_audit(
+                key["id"],
+                tool_name,
+                audit_project,
+                "upstream_error",
+                "upstream_unreachable",
+                elapsed,
+            )
+        return error(502, "上游服务暂不可用，请检查服务状态")
+
     result_headers = {
         h: upstream_response.headers[h]
         for h in ("mcp-session-id", "content-type", "mcp-protocol-version")
@@ -429,6 +595,23 @@ async def mcp(r: Request):
             if until < now():
                 bindings.pop(old, None)
         bindings[result_headers["mcp-session-id"]] = (key["id"], now() + 28800)
+
+    if method == "tools/call" and tool_name:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        if upstream_response.is_success:
+            store.log_audit(
+                key["id"], tool_name, audit_project, "ok", None, elapsed
+            )
+        else:
+            store.log_audit(
+                key["id"],
+                tool_name,
+                audit_project,
+                "upstream_error",
+                f"upstream_{upstream_response.status_code}",
+                elapsed,
+            )
+
     content = upstream_response.content
     if method == "tools/list" and upstream_response.is_success:
         allowed = READ if key["scope"] == "read" else READ | WRITE
@@ -462,4 +645,5 @@ def filter_catalog(content, allowed, mime):
     return prune(content)
 
 
-app.mount("/", StaticFiles(directory="dist", html=True), name="web")
+if Path("dist").is_dir():
+    app.mount("/", StaticFiles(directory="dist", html=True), name="web")
