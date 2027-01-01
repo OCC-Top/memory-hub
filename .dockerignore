@@ -1,0 +1,8 @@
+*
+!app.py
+!requirements.txt
+!src
+!src/**
+!package*.json
+!vite.config.js
+!index.html

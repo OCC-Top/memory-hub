@@ -1,0 +1,29 @@
+name: memory-hub
+services:
+  hub:
+    build: .
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=48m,noexec,nosuid"]
+    ports: ["127.0.0.1:8444:8444"]
+    volumes:
+      - ./secrets:/config:ro
+      - ./data:/state
+    environment:
+      HOME: /tmp
+      FASTMCP_CHECK_FOR_UPDATES: "off"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PUBLIC_HOSTS: "${PUBLIC_HOSTS:?set the HTTPS host including port}"
+      ALLOW_NETS: "${ALLOW_NETS:?set the source CIDRs seen by the container}"
+      MCP_URL: http://memory:8000/mcp
+      PGHOST: db
+      PROJECT_ROOT: /state/hub-projects
+    networks: [frontend, backend]
+networks:
+  frontend: {}
+  backend:
+    external: true
+    name: ${BM_NETWORK:?set the existing Basic Memory network}

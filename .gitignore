@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.pem
+*.key
+*.crt
+*.sqlite*
+*.log
+*.db
+.env*
+__pycache__/
+data/
+secrets/
+.venv/
+compose.yaml
