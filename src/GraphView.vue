@@ -2,12 +2,17 @@
 import { ref, watch, onMounted, onBeforeUnmount } from "vue";
 import cytoscape from "cytoscape";
 import { RefreshCw, ExternalLink, GitBranch, AlertTriangle } from "@lucide/vue";
+import { useI18n } from "./i18n/index.js";
+import { useTheme } from "./composables/theme.js";
 
 const props = defineProps({
   project: { type: String, required: true },
   api: { type: Function, required: true },
 });
 const emit = defineEmits(["open-note"]);
+
+const { t } = useI18n();
+const { resolvedTheme } = useTheme();
 
 const container = ref(null);
 const loading = ref(false);
@@ -16,10 +21,173 @@ const limit = ref(60);
 const filter = ref("all");
 const stats = ref(null);
 const selected = ref(null);
+const loadedCount = ref(0);
+
+const filterKeys = ["all", "bidirectional", "isolated", "broken"];
 
 let cy = null;
 let loadedNodes = new Map();
 let loadedEdges = new Map();
+
+function cyStyle(isDark) {
+  if (isDark) {
+    return [
+      {
+        selector: "node",
+        style: {
+          label: "data(label)",
+          "font-size": 11,
+          color: "#e6edf2",
+          "text-valign": "bottom",
+          "text-margin-y": 6,
+          "background-color": "#22c3e6",
+          "border-color": "#6be2f8",
+          "border-width": 1.5,
+          width: 22,
+          height: 22,
+          "text-max-width": 120,
+          "text-wrap": "ellipsis",
+        },
+      },
+      {
+        selector: 'node[kind = "isolated"]',
+        style: {
+          "background-color": "#2b210e",
+          "border-color": "#f0b248",
+          "border-width": 2,
+          color: "#e6edf2",
+        },
+      },
+      {
+        selector: 'node[kind = "broken"]',
+        style: {
+          shape: "diamond",
+          "background-color": "#2c1416",
+          "border-color": "#f26c67",
+          "border-width": 2,
+          "border-style": "dashed",
+          color: "#f58b87",
+        },
+      },
+      {
+        selector: "node:selected",
+        style: {
+          "border-color": "#8ceeff",
+          "border-width": 3,
+          "overlay-color": "#22c3e6",
+          "overlay-opacity": 0.22,
+          "overlay-padding": 5,
+        },
+      },
+      {
+        selector: "edge",
+        style: {
+          width: 1.5,
+          "line-color": "#3d525c",
+          "target-arrow-color": "#3d525c",
+          "target-arrow-shape": "triangle",
+          "curve-style": "bezier",
+          "arrow-scale": 0.85,
+        },
+      },
+      {
+        selector: "edge[?bidirectional]",
+        style: {
+          width: 2.5,
+          "line-color": "#22c3e6",
+          "target-arrow-color": "#22c3e6",
+          "source-arrow-color": "#22c3e6",
+          "source-arrow-shape": "triangle",
+        },
+      },
+      {
+        selector: "edge[?broken]",
+        style: {
+          "line-style": "dashed",
+          "line-color": "#e0625d",
+          "target-arrow-color": "#e0625d",
+        },
+      },
+    ];
+  }
+  return [
+    {
+      selector: "node",
+      style: {
+        label: "data(label)",
+        "font-size": 11,
+        color: "#162024",
+        "text-valign": "bottom",
+        "text-margin-y": 6,
+        "background-color": "#0d9ab8",
+        "border-color": "#087c96",
+        "border-width": 1.5,
+        width: 22,
+        height: 22,
+        "text-max-width": 120,
+        "text-wrap": "ellipsis",
+      },
+    },
+    {
+      selector: 'node[kind = "isolated"]',
+      style: {
+        "background-color": "#fdf1d6",
+        "border-color": "#b87414",
+        "border-width": 2,
+      },
+    },
+    {
+      selector: 'node[kind = "broken"]',
+      style: {
+        shape: "diamond",
+        "background-color": "#fdeceb",
+        "border-color": "#c43b37",
+        "border-width": 2,
+        "border-style": "dashed",
+        color: "#b4322e",
+      },
+    },
+    {
+      selector: "node:selected",
+      style: {
+        "border-color": "#065e73",
+        "border-width": 3,
+        "overlay-color": "#1fb6d5",
+        "overlay-opacity": 0.16,
+        "overlay-padding": 5,
+      },
+    },
+    {
+      selector: "edge",
+      style: {
+        width: 1.5,
+        "line-color": "#95aeb7",
+        "target-arrow-color": "#95aeb7",
+        "target-arrow-shape": "triangle",
+        "curve-style": "bezier",
+        "arrow-scale": 0.85,
+      },
+    },
+    {
+      selector: "edge[?bidirectional]",
+      style: {
+        width: 2.5,
+        "line-color": "#0d9ab8",
+        "target-arrow-color": "#0d9ab8",
+        "source-arrow-color": "#0d9ab8",
+        "source-arrow-shape": "triangle",
+      },
+    },
+    {
+      selector: "edge[?broken]",
+      style: {
+        "line-style": "dashed",
+        "line-color": "#d45550",
+        "target-arrow-color": "#d45550",
+      },
+    },
+  ];
+}
 
 function buildElements() {
   const nodes = Array.from(loadedNodes.values());
@@ -29,7 +197,9 @@ function buildElements() {
   if (filter.value === "all") {
     nodes.forEach((n) => keepNodeIds.add(n.id));
   } else if (filter.value === "isolated") {
-    nodes.filter((n) => n.kind === "isolated").forEach((n) => keepNodeIds.add(n.id));
+    nodes
+      .filter((n) => n.kind === "isolated")
+      .forEach((n) => keepNodeIds.add(n.id));
   } else if (filter.value === "broken") {
     edges
       .filter((e) => e.broken)
@@ -69,78 +239,7 @@ function renderCy() {
   cy = cytoscape({
     container: container.value,
     elements: buildElements(),
-    style: [
-      {
-        selector: "node",
-        style: {
-          label: "data(label)",
-          "font-size": 11,
-          color: "#1b3435",
-          "text-valign": "bottom",
-          "text-margin-y": 5,
-          "background-color": "#087968",
-          width: 24,
-          height: 24,
-          "text-max-width": 120,
-          "text-wrap": "ellipsis",
-        },
-      },
-      {
-        selector: 'node[kind = "isolated"]',
-        style: {
-          "background-color": "#fff1dc",
-          "border-color": "#b27727",
-          "border-width": 2,
-        },
-      },
-      {
-        selector: 'node[kind = "broken"]',
-        style: {
-          shape: "diamond",
-          "background-color": "#fff0ee",
-          "border-color": "#b43d38",
-          "border-width": 2,
-          "border-style": "dashed",
-          color: "#b43d38",
-        },
-      },
-      {
-        selector: "node:selected",
-        style: {
-          "border-color": "#132f30",
-          "border-width": 3,
-        },
-      },
-      {
-        selector: "edge",
-        style: {
-          width: 1.6,
-          "line-color": "#9bb7b2",
-          "target-arrow-color": "#9bb7b2",
-          "target-arrow-shape": "triangle",
-          "curve-style": "bezier",
-          "arrow-scale": 0.9,
-        },
-      },
-      {
-        selector: "edge[?bidirectional]",
-        style: {
-          width: 2.6,
-          "line-color": "#087968",
-          "target-arrow-color": "#087968",
-          "source-arrow-color": "#087968",
-          "source-arrow-shape": "triangle",
-        },
-      },
-      {
-        selector: "edge[?broken]",
-        style: {
-          "line-style": "dashed",
-          "line-color": "#d16a64",
-          "target-arrow-color": "#d16a64",
-        },
-      },
-    ],
+    style: cyStyle(resolvedTheme.value === "dark"),
     layout: {
       name: "cose",
       animate: false,
@@ -175,6 +274,7 @@ async function load(centerId = null) {
         loadedNodes.set(n.id, n);
       }
     }
+    loadedCount.value = loadedNodes.size;
     for (const e of res.edges) {
       if (loadedNodes.has(e.source) && loadedNodes.has(e.target)) {
         loadedEdges.set(e.id, e);
@@ -188,9 +288,15 @@ async function load(centerId = null) {
   }
 }
 
-watch(() => props.project, () => load(null));
+watch(
+  () => props.project,
+  () => load(null),
+);
 watch(filter, () => renderCy());
 watch(limit, () => load(null));
+watch(resolvedTheme, () => {
+  if (cy) cy.style(cyStyle(resolvedTheme.value === "dark")).update();
+});
 onMounted(() => load(null));
 onBeforeUnmount(() => {
   if (cy) cy.destroy();
@@ -200,73 +306,79 @@ onBeforeUnmount(() => {
 <template>
   <div class="graph-wrap">
     <div class="row graph-bar card">
-      <div class="row filter-group">
+      <div class="row filter-group" role="group" :aria-label="t('graph.filters')">
         <button
-          v-for="[k, label] in [
-            ['all', '全部'],
-            ['bidirectional', '双向链接'],
-            ['isolated', '孤立笔记'],
-            ['broken', '断链'],
-          ]"
+          v-for="k in filterKeys"
           :key="k"
+          type="button"
           :class="{ selected: filter === k }"
+          :aria-pressed="filter === k"
           @click="filter = k"
         >
-          {{ label }}
+          {{ t("graph." + k) }}
         </button>
       </div>
       <div class="spacer"></div>
       <label class="inline-label">
-        节点上限
-        <select v-model.number="limit" :disabled="loading">
+        {{ t("graph.limit") }}
+        <select
+          v-model.number="limit"
+          :aria-label="t('graph.limit')"
+          :disabled="loading"
+        >
           <option :value="30">30</option>
           <option :value="60">60</option>
           <option :value="120">120</option>
           <option :value="200">200</option>
         </select>
       </label>
-      <button @click="load(null)" :disabled="loading">
-        <RefreshCw :class="{ spin: loading }" />重置视图
+      <button class="secondary" type="button" @click="load(null)" :disabled="loading">
+        <RefreshCw :class="{ spin: loading }" />{{ t("graph.reset") }}
       </button>
     </div>
 
     <div v-if="stats" class="row graph-meta">
-      <span class="pill">笔记 {{ stats.total_notes }}</span>
-      <span class="pill">已加载 {{ loadedNodes.size }}</span>
-      <span class="pill">双向 {{ stats.bidirectional_pairs }}</span>
-      <span class="pill warn">孤立 {{ stats.isolated_notes }}</span>
-      <span class="pill bad">断链 {{ stats.broken_links }}</span>
+      <span class="pill">{{ t("graph.notes", { n: stats.total_notes }) }}</span>
+      <span class="pill">{{ t("graph.loaded", { n: loadedCount }) }}</span>
+      <span class="pill">{{ t("graph.bi", { n: stats.bidirectional_pairs }) }}</span>
+      <span class="pill warn">{{ t("graph.iso", { n: stats.isolated_notes }) }}</span>
+      <span class="pill bad">{{ t("graph.brk", { n: stats.broken_links }) }}</span>
       <span v-if="stats.truncated" class="pill warn">
-        已按上限截断，可点击节点展开一跳关系
+        {{ t("graph.truncated") }}
       </span>
     </div>
 
-    <div v-if="err" class="err row">
+    <div v-if="err" class="err row" role="alert">
       <AlertTriangle />{{ err }}
     </div>
 
     <div class="card graph-stage">
       <div ref="container" class="cy-canvas"></div>
       <div v-if="selected" class="row graph-detail">
-        <div>
+        <div class="graph-detail-info">
           <strong>{{ selected.label }}</strong>
-          <p v-if="selected.file_path">{{ selected.file_path }} · 关联度 {{ selected.degree }}</p>
-          <p v-else>断链目标（当前项目未找到对应笔记）</p>
+          <p v-if="selected.file_path">
+            {{ t("graph.degree", { path: selected.file_path, n: selected.degree }) }}
+          </p>
+          <p v-else>{{ t("graph.brokenTarget") }}</p>
         </div>
         <div class="spacer"></div>
         <button
           v-if="selected.entity_id != null"
+          class="secondary"
+          type="button"
           @click="load(selected.entity_id)"
           :disabled="loading"
         >
-          <GitBranch />展开一跳关系
+          <GitBranch />{{ t("graph.expand") }}
         </button>
         <button
           v-if="selected.file_path"
           class="primary"
+          type="button"
           @click="emit('open-note', selected.file_path)"
         >
-          <ExternalLink />打开原笔记
+          <ExternalLink />{{ t("graph.open") }}
         </button>
       </div>
     </div>

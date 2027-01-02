@@ -28,23 +28,28 @@ import {
   PanelLeft,
   ArrowLeft,
   ArrowRight,
-  LockKeyhole,
   Download,
   HardDrive,
   AlertTriangle,
+  Inbox,
 } from "@lucide/vue";
 import MarkdownIt from "markdown-it";
 import DOMPurify from "dompurify";
+import LoginView from "./components/LoginView.vue";
+import PrefSwitcher from "./components/PrefSwitcher.vue";
+import { useI18n } from "./i18n/index.js";
 const GraphView = defineAsyncComponent(() => import("./GraphView.vue"));
 
+const { t, te, formatTime: time } = useI18n();
 const md = new MarkdownIt({ html: false, breaks: true });
 const nav = [
-  ["概览", LayoutDashboard],
-  ["记忆库", BookOpen],
-  ["图谱", Share2],
-  ["项目", Folders],
-  ["访问令牌", KeyRound],
+  ["overview", LayoutDashboard],
+  ["library", BookOpen],
+  ["graph", Share2],
+  ["projects", Folders],
+  ["tokens", KeyRound],
 ];
+const addLabels = ["newNote", "newNote", "newNote", "newProject", "createToken"];
 const logged = ref(null),
   pw = ref(""),
   tab = ref(0),
@@ -76,41 +81,57 @@ const rows = ref([]),
   selectedProjects = ref([]),
   chosen = ref(null);
 
-const render = (t) =>
+const render = (s) =>
   DOMPurify.sanitize(
-    md.render(t.replace(/^---\r?\n[\s\S]*?\r?\n---(\r?\n|$)/, "")),
+    md.render(s.replace(/^---\r?\n[\s\S]*?\r?\n---(\r?\n|$)/, "")),
     { FORBID_TAGS: ["img", "style", "form", "input"], FORBID_ATTR: ["style"] },
   );
-const time = (v) =>
-  v
-    ? new Date(typeof v === "number" ? v * 1000 : v).toLocaleString("zh-CN", {
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : "—";
 const active = (k) => !k.revoked && k.expires > Date.now() / 1000;
 const address = location.origin + "/mcp";
+const pageKey = computed(() => nav[tab.value][0]);
 const stats = computed(() => [
   [
-    "全部笔记",
+    "notes",
     data.value.projects.reduce((s, p) => s + (p.notes || 0), 0),
     FileText,
     1,
   ],
-  ["向量分块", data.value.db.vectors, Binary, 1],
-  ["项目", data.value.projects.length, Folders, 3],
-  ["有效令牌", keys.value.filter(active).length, KeyRound, 4],
+  ["vectors", data.value.db.vectors, Binary, 1],
+  ["projects", data.value.projects.length, Folders, 3],
+  ["activeTokens", keys.value.filter(active).length, KeyRound, 4],
 ]);
+const serviceRows = computed(() => [
+  ["Basic Memory", t("overview.mcpConnected")],
+  ["PostgreSQL", (data.value.db.pg || "").split(" ")[0] || t("app.empty")],
+  ["pgvector", data.value.db.vector || t("app.empty")],
+  [t("overview.dimensions"), data.value.db.dimensions || t("overview.waitingIndex")],
+  [t("overview.dbSize"), ((data.value.db.bytes || 0) / 1048576).toFixed(1) + " MB"],
+]);
+const coverage = computed(
+  () =>
+    (backup.value.coverage || [])
+      .map((c) => te("backup.cov." + c, c))
+      .join(t("backup.sep")) || t("app.empty"),
+);
 const legacyCount = computed(
   () => keys.value.filter((k) => active(k) && k.legacy_all_projects).length,
 );
+const modalTitle = computed(
+  () =>
+    ({
+      edit: draft.value.checksum ? t("modal.editNote") : t("modal.newNote"),
+      delete: t("modal.deleteNote"),
+      revoke: t("modal.revokeToken"),
+      key: t("modal.createToken"),
+      project: t("modal.newProject"),
+      secret: t("modal.saveToken"),
+    })[modal.value],
+);
+const outcomeClass = (o) => (o === "ok" ? "" : o === "denied" ? "bad" : "warn");
 
 let timeout;
-function notify(t) {
-  toast.value = t;
+function notify(msg) {
+  toast.value = msg;
   clearTimeout(timeout);
   timeout = setTimeout(() => (toast.value = ""), 2800);
 }
@@ -130,7 +151,7 @@ async function api(path, body, method) {
       keys.value = [];
       auditRows.value = [];
     }
-    throw Error(typeof j.detail === "string" ? j.detail : "请检查输入");
+    throw Error(typeof j.detail === "string" ? j.detail : t("error.checkInput"));
   }
   return j;
 }
@@ -248,10 +269,10 @@ function save() {
   run(async () => {
     const d = draft.value;
     const path = d.path.trim().replace(/\.md$/i, "") + ".md";
-    if (!d.checksum && !d.title?.trim()) throw Error("请输入笔记标题");
+    if (!d.checksum && !d.title?.trim()) throw Error(t("error.titleRequired"));
     const saved = await api("write", { ...d, path, project: project.value });
     close();
-    notify("笔记已保存");
+    notify(t("toast.saved"));
     tab.value = 1;
     query.value = "";
     page.value = 1;
@@ -274,7 +295,7 @@ function remove() {
       checksum: n.checksum,
     });
     close();
-    notify("笔记已删除");
+    notify(t("toast.deleted"));
     note.value = null;
     await refresh();
   });
@@ -284,11 +305,11 @@ function create() {
     if (modal.value === "project") {
       await api("projects", { name: name.value });
       close();
-      notify("项目已创建");
+      notify(t("toast.projectCreated"));
       await refresh();
     } else {
       if (projectMode.value === "scoped" && !selectedProjects.value.length) {
-        throw Error("限定项目模式下请至少选择一个项目");
+        throw Error(t("error.scopedRequired"));
       }
       const k = await api("keys", {
         name: name.value.trim(),
@@ -308,7 +329,7 @@ function revoke() {
   run(async () => {
     await api("keys/" + chosen.value.id, null, "DELETE");
     close();
-    notify("令牌已撤销");
+    notify(t("toast.revoked"));
     keys.value = await api("keys");
   });
 }
@@ -318,7 +339,7 @@ function pruneAudit() {
       days: retentionDays.value,
       save_default: true,
     });
-    notify(`已清理 ${res.deleted} 条过期审计日志`);
+    notify(t("toast.pruned", { n: res.deleted }));
     await loadAudit();
   });
 }
@@ -343,115 +364,133 @@ function add() {
 async function copy(v) {
   try {
     await navigator.clipboard.writeText(v);
-    notify("已复制");
+    notify(t("toast.copied"));
   } catch {
-    error.value = "请选中内容手动复制";
+    error.value = t("error.copyManual");
   }
+}
+function onModalKey(e) {
+  if (e.key === "Escape" && !busy.value) close();
 }
 </script>
 
 <template>
-  <div class="login" v-if="logged === false">
-    <form class="card" @submit.prevent="login">
-      <div class="brand"><Layers /> Memory Hub</div>
-      <h1>登录记忆中心</h1>
-      <p>管理你的知识库与 Agent 访问权限</p>
-      <label
-        >管理密码<input
-          type="password"
-          v-model="pw"
-          autocomplete="current-password"
-          placeholder="输入管理密码"
-          required
-      /></label>
-      <button class="primary" :disabled="busy">
-        <LockKeyhole />{{ busy ? "连接中…" : "登录" }}
-      </button>
-      <p class="err" v-if="error">{{ error }}</p>
-    </form>
+  <LoginView
+    v-if="logged === false"
+    v-model="pw"
+    :busy="busy"
+    :error="error"
+    @login="login"
+  />
+  <div v-else-if="logged === null" class="login boot">
+    <div class="boot-inner">
+      <span class="brand-mark"><Layers /></span>
+      <span>{{ t("app.connecting") }}</span>
+    </div>
   </div>
-  <div v-else-if="logged === null" class="login">正在连接 Memory Hub…</div>
   <template v-else>
-    <div v-if="mobile" class="shade" @click="mobile = false"></div>
-    <aside :class="{ shown: mobile }">
-      <div class="brand"><Layers />Memory Hub</div>
-      <small>工作空间</small>
-      <button
-        v-for="([label, icon], i) in nav"
-        :key="label"
-        :class="{ active: tab === i }"
-        @click="go(i)"
-      >
-        <component :is="icon" />{{ label }}
-      </button>
+    <div v-if="mobile" class="scrim" @click="mobile = false"></div>
+    <aside class="sidebar" :class="{ shown: mobile }">
+      <div class="row side-top">
+        <div class="brand"><Layers />Memory Hub</div>
+        <button
+          class="icon close-nav"
+          type="button"
+          :aria-label="t('app.closeMenu')"
+          @click="mobile = false"
+        >
+          <X />
+        </button>
+      </div>
+      <small class="side-label">{{ t("app.workspace") }}</small>
+      <nav class="side-nav">
+        <button
+          v-for="([key, icon], i) in nav"
+          :key="key"
+          :class="{ active: tab === i }"
+          :aria-current="tab === i ? 'page' : undefined"
+          @click="go(i)"
+        >
+          <component :is="icon" />{{ t("nav." + key) }}
+        </button>
+      </nav>
       <div class="spacer"></div>
-      <div class="foot"><i></i> Basic Memory <span>在线</span></div>
-      <button @click="logout"><LogOut />退出登录</button>
+      <div class="side-prefs"><PrefSwitcher /></div>
+      <div class="foot">
+        <i></i> Basic Memory <span>{{ t("app.online") }}</span>
+      </div>
+      <button class="logout" @click="logout">
+        <LogOut />{{ t("app.logout") }}
+      </button>
     </aside>
-    <main>
-      <header>
-        <button class="menu" @click="mobile = true"><Menu /></button>记忆中心
-        <ChevronRight /> <strong>{{ nav[tab][0] }}</strong>
+    <main class="main">
+      <header class="topbar">
+        <button
+          class="icon menu"
+          :aria-label="t('app.openMenu')"
+          :aria-expanded="mobile"
+          @click="mobile = true"
+        >
+          <Menu />
+        </button>
+        <span class="crumb-root">{{ t("app.hub") }}</span>
+        <ChevronRight class="crumb-sep" />
+        <strong class="crumb-current">{{ t("nav." + pageKey) }}</strong>
         <div class="spacer"></div>
-        <button class="icon" title="刷新" @click="run(refresh)">
+        <button
+          class="icon"
+          :title="t('app.refresh')"
+          :aria-label="t('app.refresh')"
+          @click="run(refresh)"
+        >
           <RefreshCw :class="{ spin: busy }" />
         </button>
         <select
-          aria-label="当前项目"
+          class="project-select"
+          :aria-label="t('app.currentProject')"
           :value="project"
           :disabled="busy"
           @change="go(tab, $event.target.value)"
         >
           <option v-for="p in data.projects" :key="p.name">{{ p.name }}</option>
         </select>
+        <div class="top-prefs"><PrefSwitcher /></div>
       </header>
-      <section>
+      <section class="content">
         <div class="row heading">
-          <div>
-            <h1>
-              {{
-                ["工作空间概览", "记忆库", "知识图谱", "项目管理", "访问令牌"][
-                  tab
-                ]
-              }}
-            </h1>
-            <p>
-              {{
-                [
-                  "全部项目的存储、备份与访问概况",
-                  project + " · 搜索和编辑 Markdown 笔记",
-                  project + " · 按需展开笔记关联、孤立节点与断链",
-                  "按主题组织记忆，点击项目进入记忆库",
-                  "为每个 Agent 分配项目级权限并审计调用记录",
-                ][tab]
-              }}
-            </p>
+          <div class="heading-text">
+            <h1>{{ t("page." + pageKey + ".title") }}</h1>
+            <p>{{ t("page." + pageKey + ".sub", { project }) }}</p>
           </div>
           <button class="primary" :disabled="busy" @click="add">
-            <Plus />{{
-              ["新建笔记", "新建笔记", "新建笔记", "新建项目", "创建令牌"][tab]
-            }}
+            <Plus />{{ t("action." + addLabels[tab]) }}
           </button>
         </div>
-        <div v-if="error && !modal" class="err">{{ error }}</div>
+        <div v-if="error && !modal" class="err" role="alert">
+          <AlertTriangle />{{ error }}
+        </div>
 
         <template v-if="tab === 0">
           <div class="stats">
             <button
-              v-for="[label, v, icon, i] in stats"
-              :key="label"
-              class="card"
+              v-for="[key, v, icon, i] in stats"
+              :key="key"
+              class="card stat"
               @click="go(i)"
             >
-              <div class="row"><component :is="icon" />{{ label }}</div>
-              <b>{{ v }}</b>
+              <div class="row stat-label">
+                <component :is="icon" />{{ t("stats." + key) }}
+              </div>
+              <b>{{ v ?? t("app.empty") }}</b>
             </button>
           </div>
           <div class="overview">
             <div class="card">
               <div class="row cap">
-                <h2>最近更新</h2>
-                <button @click="go(1)">{{ project }} <ArrowUpRight /></button>
+                <h2>{{ t("overview.recent") }}</h2>
+                <button class="chip-btn" @click="go(1)">
+                  {{ project }} <ArrowUpRight />
+                </button>
               </div>
               <button
                 class="item"
@@ -466,68 +505,57 @@ async function copy(v) {
                 </div>
                 <time>{{ time(r.updated_at) }}</time>
               </button>
-              <p class="empty" v-if="!rows.length">当前项目还没有笔记</p>
+              <div class="empty" v-if="!rows.length">
+                <Inbox />
+                <p>{{ t("overview.emptyNotes") }}</p>
+              </div>
             </div>
             <div class="stack">
               <div class="card">
                 <div class="row cap">
-                  <h2>服务状态</h2>
-                  <Activity />
+                  <h2>{{ t("overview.service") }}</h2>
+                  <Activity class="cap-icon" />
                 </div>
                 <div class="details">
-                  <div
-                    v-for="[k, v] in [
-                      ['Basic Memory', 'MCP 已连接'],
-                      ['PostgreSQL', (data.db.pg || '').split(' ')[0]],
-                      ['pgvector', data.db.vector],
-                      ['向量维度', data.db.dimensions || '等待索引'],
-                      [
-                        '数据库大小',
-                        ((data.db.bytes || 0) / 1048576).toFixed(1) + ' MB',
-                      ],
-                    ]"
-                    :key="k"
-                  >
-                    <span>{{ k }}</span
-                    ><strong>{{ v }}</strong>
+                  <div v-for="[k, v] in serviceRows" :key="k">
+                    <span>{{ k }}</span><strong>{{ v }}</strong>
                   </div>
                 </div>
                 <div class="tip">
-                  <Database />数据来自 PostgreSQL 只读查询。笔记编辑通过 Basic
-                  Memory 同步。
+                  <Database />{{ t("overview.dataTip") }}
                 </div>
               </div>
 
               <div class="card">
                 <div class="row cap">
-                  <h2>备份与恢复状态</h2>
-                  <HardDrive />
+                  <h2>{{ t("backup.title") }}</h2>
+                  <HardDrive class="cap-icon" />
                 </div>
                 <div class="details" v-if="backup.configured && backup.valid">
                   <div>
-                    <span>最近成功</span>
+                    <span>{{ t("backup.lastSuccess") }}</span>
                     <strong>{{ time(backup.last_success_at) }}</strong>
                   </div>
                   <div>
-                    <span>校验结果</span>
+                    <span>{{ t("backup.verify") }}</span>
                     <span :class="['pill', backup.verified ? '' : 'bad']">{{
-                      backup.verified ? "校验通过" : "校验异常"
+                      backup.verified ? t("backup.verified") : t("backup.verifyFailed")
                     }}</span>
                   </div>
                   <div>
-                    <span>覆盖范围</span>
-                    <strong>{{ (backup.coverage || []).join("、") || "—" }}</strong>
+                    <span>{{ t("backup.coverage") }}</span>
+                    <strong>{{ coverage }}</strong>
                   </div>
                   <div>
-                    <span>已撤销令牌</span>
-                    <strong>{{ backup.revoked_tokens_count ?? "—" }}</strong>
+                    <span>{{ t("backup.revokedTokens") }}</span>
+                    <strong>{{ backup.revoked_tokens_count ?? t("app.empty") }}</strong>
                   </div>
                 </div>
                 <div class="tip" v-else>
                   <HardDrive />{{
                     backup.configured
-                      ? backup.error || "备份清单格式异常"
-                      : "尚未挂载只读备份状态清单。由独立受限任务运行 scripts/backup_hub.py 生成，容器无需宿主机权限。"
+                      ? backup.error || t("backup.badManifest")
+                      : t("backup.notConfigured")
                   }}
                 </div>
               </div>
@@ -536,19 +564,24 @@ async function copy(v) {
         </template>
 
         <template v-if="tab === 1">
-          <form class="search card" @submit.prevent="find()">
-            <Search /><input
+          <form class="search card" role="search" @submit.prevent="find()">
+            <Search class="search-icon" /><input
               v-model="query"
               type="search"
-              placeholder="搜索当前项目…"
+              :aria-label="t('library.searchPlaceholder')"
+              :placeholder="t('library.searchPlaceholder')"
               @search="!query && find()"
             />
-            <select v-model="mode" aria-label="检索方式">
-              <option value="hybrid">混合检索</option>
-              <option value="vector">语义检索</option>
-              <option value="text">全文搜索</option>
+            <select v-model="mode" :aria-label="t('library.searchMode')">
+              <option value="hybrid">{{ t("library.hybrid") }}</option>
+              <option value="vector">{{ t("library.vector") }}</option>
+              <option value="text">{{ t("library.text") }}</option>
             </select>
-            <button class="primary" :disabled="busy">搜索</button>
+            <button class="primary" :disabled="busy">
+              <Search class="only-sm" /><span class="hide-sm">{{
+                t("library.search")
+              }}</span>
+            </button>
           </form>
           <div class="library card" :class="{ reading: note }">
             <div class="list">
@@ -564,36 +597,52 @@ async function copy(v) {
                   <strong>{{ r.title || r.file_path }}</strong>
                   <p>{{ r.file_path || r.permalink }}</p>
                 </div>
-                <time v-if="r.score != null">{{
-                  Number(r.score).toFixed(2)
-                }}</time>
+                <time v-if="r.score != null">{{ Number(r.score).toFixed(2) }}</time>
               </button>
-              <p class="empty" v-if="!rows.length">没有匹配的笔记</p>
+              <div class="empty" v-if="!rows.length">
+                <Inbox />
+                <p>{{ t("library.noMatch") }}</p>
+              </div>
               <div class="row pages" v-if="more || page > 1">
-                <button :disabled="page === 1" @click="find(page - 1)">
-                  <ArrowLeft /></button
-                >{{ page
-                }}<button :disabled="!more" @click="find(page + 1)">
+                <button
+                  class="icon secondary"
+                  :disabled="page === 1"
+                  :aria-label="t('library.prev')"
+                  @click="find(page - 1)"
+                >
+                  <ArrowLeft />
+                </button>
+                <span :aria-label="t('library.page', { n: page })">{{ page }}</span>
+                <button
+                  class="icon secondary"
+                  :disabled="!more"
+                  :aria-label="t('library.next')"
+                  @click="find(page + 1)"
+                >
                   <ArrowRight />
                 </button>
               </div>
             </div>
             <article v-if="note">
               <div class="row tools">
-                <button @click="note = null"><PanelLeft />列表</button>
+                <button class="secondary" @click="note = null">
+                  <PanelLeft />{{ t("library.list") }}
+                </button>
                 <div class="spacer"></div>
-                <button @click="edit(note)"><Pencil />编辑</button
-                ><button class="danger" @click="modal = 'delete'">
-                  <Trash2 />删除
+                <button class="secondary" @click="edit(note)">
+                  <Pencil />{{ t("library.edit") }}
+                </button>
+                <button class="secondary danger" @click="modal = 'delete'">
+                  <Trash2 />{{ t("library.delete") }}
                 </button>
               </div>
               <h1>{{ note.title }}</h1>
-              <p>{{ note.file_path }}</p>
+              <p class="note-path">{{ note.file_path }}</p>
               <div class="markdown" v-html="render(note.content)"></div>
             </article>
-            <div v-else class="empty">
+            <div v-else class="empty reader-empty">
               <BookOpen />
-              <p>选择一篇笔记开始阅读</p>
+              <p>{{ t("library.pick") }}</p>
             </div>
           </div>
         </template>
@@ -605,155 +654,187 @@ async function copy(v) {
           @open-note="openByPath"
         />
 
-        <div class="projects" v-if="tab === 3">
-          <button
-            class="card"
-            v-for="p in data.projects"
-            :key="p.name"
-            @click="go(1, p.name)"
-          >
-            <div class="row">
-              <Folders /><strong>{{ p.name }}</strong
-              ><span v-if="p.default" class="pill">默认</span>
-              <div class="spacer"></div>
-              <ArrowUpRight />
-            </div>
-            <h2>{{ p.notes || 0 }} 篇笔记</h2>
-            <p>最近更新 {{ time(p.updated) }}</p>
-          </button>
-        </div>
+        <template v-if="tab === 3">
+          <div class="projects">
+            <button
+              class="card"
+              v-for="p in data.projects"
+              :key="p.name"
+              @click="go(1, p.name)"
+            >
+              <div class="row">
+                <Folders /><strong>{{ p.name }}</strong
+                ><span v-if="p.default" class="pill">{{ t("projects.default") }}</span>
+                <div class="spacer"></div>
+                <ArrowUpRight class="go-icon" />
+              </div>
+              <h2>{{ t("projects.notes", { n: p.notes || 0 }) }}</h2>
+              <p>{{ t("projects.updated", { time: time(p.updated) }) }}</p>
+            </button>
+          </div>
+          <div class="card empty" v-if="!data.projects.length">
+            <Folders />
+            <p>{{ t("projects.empty") }}</p>
+          </div>
+        </template>
 
         <template v-if="tab === 4">
           <div class="row address card">
-            <Globe />
-            <div>
+            <Globe class="address-icon" />
+            <div class="address-text">
               <strong>Streamable HTTP</strong>
               <p>{{ address }}</p>
             </div>
             <div class="spacer"></div>
-            <button @click="copy(address)"><Copy />复制</button>
+            <button class="secondary" @click="copy(address)">
+              <Copy />{{ t("tokens.copy") }}
+            </button>
           </div>
           <div v-if="legacyCount > 0" class="warn-banner row">
             <AlertTriangle />
-            当前有 {{ legacyCount }} 枚 V1.0 旧令牌默认覆盖全部项目，建议逐步替换为按项目授权的新令牌后再撤销旧令牌。
+            <span>{{ t("tokens.legacyWarn", { n: legacyCount }) }}</span>
           </div>
-          <p class="notice">
-            使用 Bearer 认证，新令牌默认按项目隔离。这里只管理此入口签发的令牌，已有
-            MCP 连接保持独立。
-          </p>
-          <div class="card table">
-            <table>
-              <thead>
-                <tr>
-                  <th>Agent / 前缀</th>
-                  <th>权限</th>
-                  <th>项目范围</th>
-                  <th>状态</th>
-                  <th>调用统计（成/拒/错）</th>
-                  <th>均值耗时</th>
-                  <th>到期时间</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="k in keys" :key="k.id">
-                  <td>
-                    <strong>{{ k.name }}</strong>
-                    <p>{{ k.prefix }}…</p>
-                  </td>
-                  <td>{{ k.scope === "read" ? "只读" : "读写及删除" }}</td>
-                  <td>
-                    <span v-if="k.legacy_all_projects" class="pill warn"
-                      >旧版全部项目 · 建议迁移</span
-                    >
-                    <span v-else-if="k.project_mode === 'all'" class="pill"
-                      >全部项目</span
-                    >
-                    <div v-else class="pills">
-                      <span
-                        v-for="pn in k.allowed_project_names"
-                        :key="pn"
-                        class="pill"
-                        >{{ pn }}</span
+          <p class="notice">{{ t("tokens.notice") }}</p>
+          <div class="card">
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{{ t("tokens.th.agent") }}</th>
+                    <th>{{ t("tokens.th.scope") }}</th>
+                    <th>{{ t("tokens.th.projects") }}</th>
+                    <th>{{ t("tokens.th.status") }}</th>
+                    <th>{{ t("tokens.th.stats") }}</th>
+                    <th>{{ t("tokens.th.avg") }}</th>
+                    <th>{{ t("tokens.th.expires") }}</th>
+                    <th>{{ t("tokens.th.actions") }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="k in keys" :key="k.id">
+                    <td>
+                      <strong>{{ k.name }}</strong>
+                      <p class="mono">{{ k.prefix }}…</p>
+                    </td>
+                    <td>{{ k.scope === "read" ? t("tokens.read") : t("tokens.write") }}</td>
+                    <td>
+                      <span v-if="k.legacy_all_projects" class="pill warn">{{
+                        t("tokens.legacy")
+                      }}</span>
+                      <span v-else-if="k.project_mode === 'all'" class="pill">{{
+                        t("tokens.allProjects")
+                      }}</span>
+                      <div v-else class="pills">
+                        <span
+                          v-for="pn in k.allowed_project_names"
+                          :key="pn"
+                          class="pill"
+                          >{{ pn }}</span
+                        >
+                      </div>
+                    </td>
+                    <td>
+                      <span :class="active(k) ? 'pill' : 'pill muted'">{{
+                        k.revoked
+                          ? t("tokens.revoked")
+                          : active(k)
+                            ? t("tokens.active")
+                            : t("tokens.expired")
+                      }}</span>
+                    </td>
+                    <td class="num">
+                      {{ k.stats?.ok ?? 0 }} /
+                      <span class="danger">{{ k.stats?.denied ?? 0 }}</span> /
+                      {{ k.stats?.upstream_error ?? 0 }}
+                    </td>
+                    <td class="num">
+                      {{ k.stats?.avg_ms ? k.stats.avg_ms + " ms" : t("app.empty") }}
+                    </td>
+                    <td>{{ time(k.expires) }}</td>
+                    <td>
+                      <button
+                        class="secondary danger sm"
+                        v-if="active(k)"
+                        @click="
+                          chosen = k;
+                          modal = 'revoke';
+                        "
                       >
-                    </div>
-                  </td>
-                  <td>
-                    <span :class="{ pill: active(k) }">{{
-                      k.revoked ? "已撤销" : active(k) ? "有效" : "过期"
-                    }}</span>
-                  </td>
-                  <td>
-                    {{ k.stats?.ok ?? 0 }} /
-                    <span class="danger">{{ k.stats?.denied ?? 0 }}</span> /
-                    {{ k.stats?.upstream_error ?? 0 }}
-                  </td>
-                  <td>{{ k.stats?.avg_ms ? k.stats.avg_ms + " ms" : "—" }}</td>
-                  <td>{{ time(k.expires) }}</td>
-                  <td>
-                    <button
-                      class="danger"
-                      v-if="active(k)"
-                      @click="
-                        chosen = k;
-                        modal = 'revoke';
-                      "
-                    >
-                      撤销
-                    </button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-            <p class="empty" v-if="!keys.length">
-              暂无令牌。创建后仅显示一次完整密钥。
-            </p>
+                        {{ t("tokens.revoke") }}
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="empty" v-if="!keys.length">
+              <KeyRound />
+              <p>{{ t("tokens.empty") }}</p>
+            </div>
           </div>
 
           <div class="card audit-card">
             <div class="row cap audit-head">
-              <div>
-                <h2>审计日志</h2>
-                <p>仅记录元数据，不含请求正文、认证头、凭据或笔记内容</p>
+              <div class="audit-title">
+                <h2>{{ t("audit.title") }}</h2>
+                <p>{{ t("audit.sub") }}</p>
               </div>
-              <div class="spacer"></div>
-              <select v-model="auditAgent" @change="run(loadAudit)">
-                <option value="">全部 Agent</option>
-                <option v-for="k in keys" :key="k.id" :value="String(k.id)">
-                  {{ k.name }} (#{{ k.id }})
-                </option>
-              </select>
-              <select v-model="auditOutcome" @change="run(loadAudit)">
-                <option value="">全部结果</option>
-                <option value="ok">成功</option>
-                <option value="denied">拒绝</option>
-                <option value="upstream_error">上游失败</option>
-              </select>
-              <button @click="exportAudit('csv')"><Download />CSV</button>
-              <button @click="exportAudit('json')"><Download />JSON</button>
+              <div class="row audit-tools">
+                <select
+                  v-model="auditAgent"
+                  :aria-label="t('audit.agentFilter')"
+                  @change="run(loadAudit)"
+                >
+                  <option value="">{{ t("audit.allAgents") }}</option>
+                  <option v-for="k in keys" :key="k.id" :value="String(k.id)">
+                    {{ k.name }} (#{{ k.id }})
+                  </option>
+                </select>
+                <select
+                  v-model="auditOutcome"
+                  :aria-label="t('audit.outcomeFilter')"
+                  @change="run(loadAudit)"
+                >
+                  <option value="">{{ t("audit.allOutcomes") }}</option>
+                  <option value="ok">{{ t("audit.outcome.ok") }}</option>
+                  <option value="denied">{{ t("audit.outcome.denied") }}</option>
+                  <option value="upstream_error">
+                    {{ t("audit.outcome.upstream_error") }}
+                  </option>
+                </select>
+                <button class="secondary" @click="exportAudit('csv')">
+                  <Download />CSV
+                </button>
+                <button class="secondary" @click="exportAudit('json')">
+                  <Download />JSON
+                </button>
+              </div>
             </div>
             <div class="row prune-bar">
-              <span>保留天数</span>
+              <label class="inline" for="mh-retention">{{ t("audit.retention") }}</label>
               <input
+                id="mh-retention"
+                class="retention"
                 type="number"
                 min="1"
                 max="365"
                 v-model.number="retentionDays"
-                style="width: 82px"
               />
-              <button @click="pruneAudit" :disabled="busy">保存并清理过期日志</button>
+              <button class="secondary" @click="pruneAudit" :disabled="busy">
+                {{ t("audit.prune") }}
+              </button>
             </div>
             <div class="table">
               <table>
                 <thead>
                   <tr>
-                    <th>时间</th>
-                    <th>Agent</th>
-                    <th>工具</th>
-                    <th>项目</th>
-                    <th>结果</th>
-                    <th>原因</th>
-                    <th>耗时</th>
+                    <th>{{ t("audit.th.time") }}</th>
+                    <th>{{ t("audit.th.agent") }}</th>
+                    <th>{{ t("audit.th.tool") }}</th>
+                    <th>{{ t("audit.th.project") }}</th>
+                    <th>{{ t("audit.th.outcome") }}</th>
+                    <th>{{ t("audit.th.reason") }}</th>
+                    <th>{{ t("audit.th.duration") }}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -761,171 +842,150 @@ async function copy(v) {
                     <td>{{ time(a.ts) }}</td>
                     <td>{{ a.agent_name || "#" + (a.agent_id ?? "—") }}</td>
                     <td><code>{{ a.tool }}</code></td>
-                    <td>{{ a.project || "—" }}</td>
+                    <td>{{ a.project || t("app.empty") }}</td>
                     <td>
-                      <span
-                        :class="[
-                          'pill',
-                          a.outcome === 'ok'
-                            ? ''
-                            : a.outcome === 'denied'
-                              ? 'bad'
-                              : 'warn',
-                        ]"
-                        >{{
-                          a.outcome === "ok"
-                            ? "成功"
-                            : a.outcome === "denied"
-                              ? "拒绝"
-                              : "上游失败"
-                        }}</span
-                      >
+                      <span :class="['pill', outcomeClass(a.outcome)]">{{
+                        te("audit.outcome." + a.outcome, t("audit.outcome.upstream_error"))
+                      }}</span>
                     </td>
-                    <td>{{ a.reason || "—" }}</td>
-                    <td>{{ a.duration_ms }} ms</td>
+                    <td>{{ a.reason || t("app.empty") }}</td>
+                    <td class="num">{{ a.duration_ms }} ms</td>
                   </tr>
                 </tbody>
               </table>
-              <p class="empty" v-if="!auditRows.length">暂无审计记录</p>
+            </div>
+            <div class="empty" v-if="!auditRows.length">
+              <Inbox />
+              <p>{{ t("audit.empty") }}</p>
             </div>
           </div>
         </template>
       </section>
     </main>
 
-    <div class="shade" v-if="modal">
+    <div class="shade" v-if="modal" @keydown="onModalKey">
       <div
         class="dialog card"
         :class="{ wide: modal === 'edit' }"
         role="dialog"
         aria-modal="true"
+        aria-labelledby="mh-dialog-title"
       >
-        <div class="row">
-          <h2>
-            {{
-              {
-                edit: draft.checksum ? "编辑笔记" : "新建笔记",
-                delete: "删除笔记",
-                revoke: "撤销令牌",
-                key: "创建令牌",
-                project: "新建项目",
-                secret: "请保存新令牌",
-              }[modal]
-            }}
-          </h2>
+        <div class="row dialog-head">
+          <h2 id="mh-dialog-title">{{ modalTitle }}</h2>
           <div class="spacer"></div>
-          <button title="关闭" type="button" :disabled="busy" @click="close">
+          <button
+            class="icon"
+            :title="t('app.close')"
+            :aria-label="t('app.close')"
+            type="button"
+            :disabled="busy"
+            @click="close"
+          >
             <X />
           </button>
         </div>
         <form v-if="modal === 'edit'" @submit.prevent="save">
           <div class="row fields" v-if="!draft.checksum">
             <label
-              >标题<input
-                required
-                v-model="draft.title"
-                placeholder="笔记标题" /></label
-            ><label
-              >文件路径<input
-                required
-                v-model="draft.path"
-                placeholder="notes/example.md"
+              >{{ t("modal.title")
+              }}<input required v-model="draft.title" :placeholder="t('modal.titlePh')"
+            /></label>
+            <label
+              >{{ t("modal.path")
+              }}<input required v-model="draft.path" placeholder="notes/example.md"
             /></label>
           </div>
-          <p v-else>{{ draft.path }} · 编辑原始 Markdown 时请保留顶部元数据</p>
+          <p v-else class="dialog-note">{{ t("modal.editHint", { path: draft.path }) }}</p>
           <div class="editor">
             <textarea
               required
               v-model="draft.content"
-              placeholder="写下 Markdown 内容…"
+              :aria-label="t('modal.contentPh')"
+              :placeholder="t('modal.contentPh')"
             ></textarea>
             <div class="markdown" v-html="render(draft.content)"></div>
           </div>
-          <button class="primary" :disabled="busy"><Check />保存笔记</button>
+          <div class="dialog-actions">
+            <button class="primary" :disabled="busy">
+              <Check />{{ t("modal.save") }}
+            </button>
+          </div>
         </form>
         <form
           v-else-if="modal === 'key' || modal === 'project'"
           @submit.prevent="create"
         >
           <label
-            >{{ modal === "key" ? "Agent 名称" : "项目名称"
+            >{{ modal === "key" ? t("modal.agentName") : t("modal.projectName")
             }}<input
               required
               v-model="name"
-              :pattern="
-                modal === 'project' ? '[a-z][a-z0-9\\x2d]{0,47}' : undefined
-              "
-              :placeholder="
-                modal === 'key'
-                  ? '例如 Claude Code'
-                  : '小写字母开头，可含数字和连字符'
-              "
+              :pattern="modal === 'project' ? '[a-z][a-z0-9\\x2d]{0,47}' : undefined"
+              :placeholder="modal === 'key' ? t('modal.agentPh') : t('modal.projectPh')"
           /></label>
           <template v-if="modal === 'key'">
             <label
-              >权限<select v-model="scope">
-                <option value="read">只读</option>
-                <option value="write">读写及删除</option>
+              >{{ t("modal.scope") }}<select v-model="scope">
+                <option value="read">{{ t("tokens.read") }}</option>
+                <option value="write">{{ t("tokens.write") }}</option>
               </select></label
             >
             <label
-              >项目授权范围<select v-model="projectMode">
-                <option value="scoped">限定指定项目（推荐）</option>
-                <option value="all">全部项目</option>
+              >{{ t("modal.projectScope") }}<select v-model="projectMode">
+                <option value="scoped">{{ t("modal.scoped") }}</option>
+                <option value="all">{{ t("tokens.allProjects") }}</option>
               </select></label
             >
-            <div v-if="projectMode === 'scoped'" class="check-list">
-              <small>选择允许访问的项目</small>
-              <label
-                class="check-item"
-                v-for="p in data.projects"
-                :key="p.name"
-              >
-                <input
-                  type="checkbox"
-                  :value="p.external_id"
-                  v-model="selectedProjects"
-                />
+            <fieldset v-if="projectMode === 'scoped'" class="check-list">
+              <legend>{{ t("modal.pickProjects") }}</legend>
+              <label class="check-item" v-for="p in data.projects" :key="p.name">
+                <input type="checkbox" :value="p.external_id" v-model="selectedProjects" />
                 <span>{{ p.name }}</span>
               </label>
-            </div>
+            </fieldset>
             <label
-              >有效天数（1–365）<input
-                type="number"
-                min="1"
-                max="365"
-                required
-                v-model.number="days"
+              >{{ t("modal.days")
+              }}<input type="number" min="1" max="365" required v-model.number="days"
             /></label>
           </template>
-          <button class="primary" :disabled="busy">确认创建</button>
+          <div class="dialog-actions">
+            <button class="primary" :disabled="busy">{{ t("modal.confirmCreate") }}</button>
+          </div>
         </form>
         <template v-else-if="modal === 'secret'">
-          <p>关闭后无法再次查看。请存入凭据管理器。</p>
-          <code>{{ secret }}</code>
-          <button class="primary" @click="copy(secret)">
-            <Copy />复制令牌
-          </button>
+          <p class="dialog-note">{{ t("modal.secretHint") }}</p>
+          <code class="secret">{{ secret }}</code>
+          <div class="dialog-actions">
+            <button class="primary" @click="copy(secret)">
+              <Copy />{{ t("modal.copyToken") }}
+            </button>
+          </div>
         </template>
         <template v-else>
-          <p>
-            确定{{
+          <p class="dialog-note">
+            {{
               modal === "delete"
-                ? "删除「" + note.file_path + "」"
-                : "撤销「" + chosen.name + "」的访问权限"
-            }}？此操作无法撤销。
+                ? t("modal.confirmDelete", { name: note.file_path })
+                : t("modal.confirmRevoke", { name: chosen.name })
+            }}
           </p>
-          <button
-            class="critical"
-            :disabled="busy"
-            @click="modal === 'delete' ? remove() : revoke()"
-          >
-            确认{{ modal === "delete" ? "删除" : "撤销" }}
-          </button>
+          <div class="dialog-actions">
+            <button class="secondary" type="button" :disabled="busy" @click="close">
+              {{ t("app.close") }}
+            </button>
+            <button
+              class="critical"
+              :disabled="busy"
+              @click="modal === 'delete' ? remove() : revoke()"
+            >
+              {{ modal === "delete" ? t("modal.doDelete") : t("modal.doRevoke") }}
+            </button>
+          </div>
         </template>
-        <div v-if="error" class="err">{{ error }}</div>
+        <div v-if="error" class="err" role="alert"><AlertTriangle />{{ error }}</div>
       </div>
     </div>
   </template>
-  <div v-if="toast" class="toast"><ShieldCheck />{{ toast }}</div>
+  <div v-if="toast" class="toast" role="status"><ShieldCheck />{{ toast }}</div>
 </template>
