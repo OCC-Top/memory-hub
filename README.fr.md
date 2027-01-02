@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README.en.md) | Français
 
-[![Release](https://img.shields.io/badge/release-v1.1.1-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
+[![Release](https://img.shields.io/badge/release-v1.1.2-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
 [![License](https://img.shields.io/badge/license-MITNC--1.1-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13+-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-22+-339933.svg)](https://nodejs.org/)
