@@ -48,6 +48,18 @@ os.umask(0o077)
 config = Path(os.getenv("CONFIG", "/config"))
 upstream = os.getenv("MCP_URL", "http://memory:8000/mcp")
 backup_status_file = Path(os.getenv("BACKUP_STATUS_FILE", "/state/backup-status.json"))
+try:
+    APP_VERSION = json.loads(
+        (Path(__file__).resolve().parent / "package.json").read_text(encoding="utf-8")
+    ).get("version", "1.1.3")
+except Exception:
+    APP_VERSION = "1.1.3"
+MCP_SERVER_DISCOVER_MODE = os.getenv("MCP_SERVER_DISCOVER_MODE", "compat").strip().lower()
+MCP_EMPTY_RESOURCES = os.getenv("MCP_EMPTY_RESOURCES", "1").strip() == "1"
+LOCAL_PROTOCOL_METHODS = frozenset(
+    {"server/discover", "resources/list", "resources/templates/list"}
+)
+SUPPORTED_MCP_VERSIONS = ["2025-11-25"]
 networks = [
     ipaddress.ip_network(n) for n in os.getenv("ALLOW_NETS", "127.0.0.1/32").split(",")
 ]
@@ -128,10 +140,10 @@ async def access(r: Request, call_next):
         if not store.verify_session(r.cookies.get("__Host-hub", "")):
             return error(401, "请重新登录")
     response = await call_next(r)
+    response.headers.setdefault("Cache-Control", "no-store")
     response.headers.update(
         {
             "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
-            "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
         }
@@ -498,6 +510,7 @@ async def audit_list(
     tool: str | None = None,
     project: str | None = None,
     outcome: Literal["ok", "denied", "upstream_error"] | None = None,
+    category: Literal["tool", "protocol", "denied"] | None = None,
     limit: int = 100,
     offset: int = 0,
 ):
@@ -507,6 +520,7 @@ async def audit_list(
             tool=tool,
             project=project,
             outcome=outcome,
+            category=category,
             limit=limit,
             offset=offset,
         ),
@@ -529,6 +543,7 @@ async def audit_export(
     tool: str | None = None,
     project: str | None = None,
     outcome: Literal["ok", "denied", "upstream_error"] | None = None,
+    category: Literal["tool", "protocol", "denied"] | None = None,
     limit: int = 1000,
 ):
     rows = store.query_audit(
@@ -536,6 +551,7 @@ async def audit_export(
         tool=tool,
         project=project,
         outcome=outcome,
+        category=category,
         limit=limit,
         offset=0,
     )
@@ -545,6 +561,7 @@ async def audit_export(
         "agent_id",
         "agent_name",
         "agent_prefix",
+        "category",
         "tool",
         "project",
         "outcome",
@@ -764,11 +781,124 @@ async def mcp(r: Request):
     if r.method == "POST":
         try:
             body = await r.json()
-            method = body["method"]
-            if not isinstance(method, str) or body.get("jsonrpc") != "2.0":
+            if not isinstance(body, dict):
                 raise ValueError
+            method = body.get("method")
+            if (
+                not isinstance(method, str)
+                or not (1 <= len(method) <= 128)
+                or body.get("jsonrpc") != "2.0"
+            ):
+                raise ValueError
+            params = body.get("params")
+            if params is not None and not isinstance(params, dict):
+                raise ValueError
+            is_notification = "id" not in body
+            req_id = None
+            if not is_notification:
+                req_id = body["id"]
+                if not isinstance(req_id, (str, int)) or isinstance(req_id, bool):
+                    raise ValueError
+
+            if method in LOCAL_PROTOCOL_METHODS:
+                local_headers = {"Cache-Control": "private, no-store"}
+                if method == "server/discover":
+                    if MCP_SERVER_DISCOVER_MODE == "off":
+                        elapsed = int((time.monotonic() - t0) * 1000)
+                        store.log_audit(
+                            key["id"], method, None, "denied", "method_forbidden", elapsed
+                        )
+                        return error(403, "不支持此方法")
+                    if sid:
+                        local_headers["mcp-session-id"] = sid
+                    if is_notification:
+                        elapsed = int((time.monotonic() - t0) * 1000)
+                        store.log_audit(
+                            key["id"], method, None, "ok", "protocol_query", elapsed
+                        )
+                        return Response(status_code=202, headers=local_headers)
+                    if MCP_SERVER_DISCOVER_MODE == "enabled":
+                        elapsed = int((time.monotonic() - t0) * 1000)
+                        store.log_audit(
+                            key["id"], method, None, "ok", "protocol_query", elapsed
+                        )
+                        return JSONResponse(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "resultType": "server",
+                                    "supportedVersions": SUPPORTED_MCP_VERSIONS,
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {
+                                        "name": "Memory Hub",
+                                        "version": APP_VERSION,
+                                    },
+                                },
+                            },
+                            headers=local_headers,
+                        )
+                    # Default compat mode: JSON-RPC -32601 so clients fall back cleanly to initialize
+                    elapsed = int((time.monotonic() - t0) * 1000)
+                    store.log_audit(
+                        key["id"], method, None, "ok", "protocol_compat", elapsed
+                    )
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32601, "message": "Method not found"},
+                        },
+                        headers=local_headers,
+                    )
+
+                if not MCP_EMPTY_RESOURCES:
+                    elapsed = int((time.monotonic() - t0) * 1000)
+                    store.log_audit(
+                        key["id"], method, None, "denied", "method_forbidden", elapsed
+                    )
+                    return error(403, "不支持此方法")
+                if not sid:
+                    return error(400, "缺少会话标识")
+                local_headers["mcp-session-id"] = sid
+                if params and "cursor" in params and params["cursor"] is not None:
+                    elapsed = int((time.monotonic() - t0) * 1000)
+                    store.log_audit(
+                        key["id"], method, None, "ok", "invalid_cursor", elapsed
+                    )
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32602, "message": "Invalid cursor"},
+                        },
+                        headers=local_headers,
+                    )
+                if is_notification:
+                    elapsed = int((time.monotonic() - t0) * 1000)
+                    store.log_audit(
+                        key["id"], method, None, "ok", "protocol_query", elapsed
+                    )
+                    return Response(status_code=202, headers=local_headers)
+                payload = (
+                    {"resources": []}
+                    if method == "resources/list"
+                    else {"resourceTemplates": []}
+                )
+                elapsed = int((time.monotonic() - t0) * 1000)
+                store.log_audit(
+                    key["id"], method, None, "ok", "protocol_query", elapsed
+                )
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": req_id, "result": payload},
+                    headers=local_headers,
+                )
+
             if method == "tools/call":
-                params = body["params"]
+                if not isinstance(params, dict) or not isinstance(
+                    params.get("name"), str
+                ):
+                    raise ValueError
                 tool_name = params["name"]
                 projects = await active_projects(app.state.pool)
                 try:
@@ -797,7 +927,7 @@ async def mcp(r: Request):
                         projects,
                         key,
                         sanitized_args.get("output_format"),
-                        body.get("id"),
+                        req_id,
                     )
                     resp_headers = {}
                     if sid:
@@ -869,6 +999,8 @@ async def mcp(r: Request):
         content = filter_catalog(
             content, allowed, result_headers.get("content-type", "")
         )
+    elif method == "initialize" and upstream_response.is_success:
+        content = filter_initialize(content, result_headers.get("content-type", ""))
     return Response(
         content=content,
         status_code=upstream_response.status_code,
@@ -876,24 +1008,42 @@ async def mcp(r: Request):
     )
 
 
-def filter_catalog(content, allowed, mime):
-    """Match the advertised tools to the server-enforced permissions."""
-
-    def prune(data):
+def _rewrite_jsonrpc_body(content: bytes, mime: str, transform) -> bytes:
+    def apply_one(data: bytes) -> bytes:
         packet = json.loads(data)
-        result = packet.get("result") or {}
-        if "tools" in result:
-            result["tools"] = [t for t in result["tools"] if t["name"] in allowed]
+        transform(packet)
         return json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode()
 
     if "text/event-stream" in mime:
         return b"".join(
-            b"data: " + prune(line[5:]) + b"\n"
+            b"data: " + apply_one(line[5:]) + b"\n"
             if line.startswith(b"data:") and line[5:].strip()
             else line
             for line in content.splitlines(keepends=True)
         )
-    return prune(content)
+    return apply_one(content)
+
+
+def filter_catalog(content, allowed, mime):
+    """Match the advertised tools to the server-enforced permissions."""
+
+    def prune(packet):
+        result = packet.get("result") or {}
+        if "tools" in result:
+            result["tools"] = [t for t in result["tools"] if t["name"] in allowed]
+
+    return _rewrite_jsonrpc_body(content, mime, prune)
+
+
+def filter_initialize(content, mime):
+    """Advertise only the capabilities Memory Hub actually implements."""
+
+    def prune(packet):
+        result = packet.get("result")
+        if isinstance(result, dict):
+            result["capabilities"] = {"tools": {}}
+
+    return _rewrite_jsonrpc_body(content, mime, prune)
 
 
 if Path("dist").is_dir():

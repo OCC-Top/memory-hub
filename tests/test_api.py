@@ -437,3 +437,183 @@ def test_search_settings_and_below_threshold_override(hub_client, monkeypatch):
     assert r2.status_code == 200
     assert captured[-1][1]["mode"] == "hybrid"
     assert captured[-1][1]["min_similarity"] == 0.05
+
+
+def test_mcp_discovery_empty_resources_and_init_filtering(hub_client, monkeypatch):
+    client, app_mod, _, fake_http = hub_client
+
+    # Issue two tokens to verify cross-token session isolation
+    k1 = client.post(
+        "/api/keys",
+        json={"name": "agent-1", "scope": "read", "days": 7, "project_mode": "scoped", "allowed_projects": ["ext-alpha"]},
+    ).json()
+    k2 = client.post(
+        "/api/keys",
+        json={"name": "agent-2", "scope": "read", "days": 7, "project_mode": "scoped", "allowed_projects": ["ext-alpha"]},
+    ).json()
+    auth1 = {"Authorization": f"Bearer {k1['token']}"}
+    auth2 = {"Authorization": f"Bearer {k2['token']}"}
+
+    # Unauthenticated discover rejected before returning anything
+    assert (
+        client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "server/discover"}).status_code
+        == 401
+    )
+
+    # Batch request and invalid IDs rejected with 400
+    assert (
+        client.post(
+            "/mcp",
+            headers=auth1,
+            json=[{"jsonrpc": "2.0", "id": 1, "method": "server/discover"}],
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/mcp",
+            headers=auth1,
+            json={"jsonrpc": "2.0", "id": True, "method": "server/discover"},
+        ).status_code
+        == 400
+    )
+
+    # server/discover compat mode returns -32601 without forwarding upstream or incrementing calls
+    monkeypatch.setattr(app_mod, "MCP_SERVER_DISCOVER_MODE", "compat")
+    r_compat = client.post(
+        "/mcp",
+        headers=auth1,
+        json={"jsonrpc": "2.0", "id": 0, "method": "server/discover"},
+    )
+    assert r_compat.status_code == 200
+    assert r_compat.headers["cache-control"] == "private, no-store"
+    assert r_compat.json()["id"] == 0
+    assert r_compat.json()["error"]["code"] == -32601
+    assert len(fake_http.forwarded) == 0
+
+    # server/discover enabled mode returns minimal server capabilities
+    monkeypatch.setattr(app_mod, "MCP_SERVER_DISCOVER_MODE", "enabled")
+    r_en = client.post(
+        "/mcp",
+        headers=auth1,
+        json={"jsonrpc": "2.0", "id": "disc-1", "method": "server/discover"},
+    )
+    assert r_en.status_code == 200
+    assert r_en.headers["cache-control"] == "private, no-store"
+    result = r_en.json()["result"]
+    assert r_en.json()["id"] == "disc-1"
+    assert result["resultType"] == "server"
+    assert result["supportedVersions"] == ["2025-11-25"]
+    assert result["capabilities"] == {"tools": {}}
+    assert len(fake_http.forwarded) == 0
+
+    # resources/list without session returns 400
+    assert (
+        client.post(
+            "/mcp",
+            headers=auth1,
+            json={"jsonrpc": "2.0", "id": 2, "method": "resources/list"},
+        ).status_code
+        == 400
+    )
+
+    # Bind a session for agent-1 and verify cross-token access is denied (404)
+    app_mod.bindings["sess-a1"] = (k1["id"], app_mod.now() + 3600)
+    assert (
+        client.post(
+            "/mcp",
+            headers={**auth2, "mcp-session-id": "sess-a1"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "resources/list"},
+        ).status_code
+        == 404
+    )
+
+    # resources/list & resources/templates/list return empty arrays, omit nextCursor
+    s_hdr = {**auth1, "mcp-session-id": "sess-a1"}
+    rl = client.post(
+        "/mcp",
+        headers=s_hdr,
+        json={"jsonrpc": "2.0", "id": 0, "method": "resources/list"},
+    )
+    assert rl.status_code == 200
+    assert rl.headers["cache-control"] == "private, no-store"
+    assert rl.json()["id"] == 0
+    assert rl.json()["result"] == {"resources": []}
+    assert "nextCursor" not in rl.json()["result"]
+
+    rtl = client.post(
+        "/mcp",
+        headers=s_hdr,
+        json={"jsonrpc": "2.0", "id": "tpl-1", "method": "resources/templates/list"},
+    )
+    assert rtl.status_code == 200
+    assert rtl.json()["result"] == {"resourceTemplates": []}
+
+    # Invalid cursor returns -32602
+    rc = client.post(
+        "/mcp",
+        headers=s_hdr,
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/list",
+            "params": {"cursor": "bad"},
+        },
+    )
+    assert rc.status_code == 200
+    assert rc.json()["error"]["code"] == -32602
+
+    # Notification returns 202 with empty body
+    rn = client.post(
+        "/mcp",
+        headers=s_hdr,
+        json={"jsonrpc": "2.0", "method": "resources/list"},
+    )
+    assert rn.status_code == 202
+    assert rn.content == b""
+
+    # None of the local protocol queries forwarded upstream or incremented business calls
+    assert len(fake_http.forwarded) == 0
+    keys = {k["id"]: k for k in client.get("/api/keys").json()}
+    assert keys[k1["id"]]["calls"] == 0
+    assert keys[k1["id"]]["stats"]["protocol"] == 6
+    assert keys[k1["id"]]["stats"]["ok"] == 0
+
+    # Unsupported resource methods and disguised tools/call stay denied (403)
+    for bad_req in [
+        {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "memory://a"}},
+        {"jsonrpc": "2.0", "id": 5, "method": "resources/subscribe", "params": {"uri": "memory://a"}},
+        {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "server/discover", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "resources/list", "arguments": {}}},
+    ]:
+        assert client.post("/mcp", headers=s_hdr, json=bad_req).status_code == 403
+
+    # Audit category filtering works cleanly
+    proto_audit = client.get(f"/api/audit?agent_id={k1['id']}&category=protocol").json()["rows"]
+    denied_audit = client.get(f"/api/audit?agent_id={k1['id']}&category=denied").json()["rows"]
+    assert len(proto_audit) == 6
+    assert len(denied_audit) == 4
+
+    # initialize capability filter works for both JSON and SSE
+    raw_init = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {
+                    "tools": {"listChanged": True},
+                    "resources": {"subscribe": False, "listChanged": True},
+                    "prompts": {"listChanged": True},
+                    "logging": {},
+                },
+            },
+        }
+    ).encode()
+    filtered_json = json.loads(app_mod.filter_initialize(raw_init, "application/json"))
+    assert filtered_json["result"]["capabilities"] == {"tools": {}}
+
+    sse_body = b"event: message\r\ndata: " + raw_init + b"\r\n\r\n"
+    filtered_sse = app_mod.filter_initialize(sse_body, "text/event-stream").decode()
+    data_line = [l for l in filtered_sse.splitlines() if l.startswith("data:")][0]
+    assert json.loads(data_line[5:])["result"]["capabilities"] == {"tools": {}}

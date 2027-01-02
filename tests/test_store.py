@@ -99,6 +99,32 @@ def test_audit_logging_stats_and_pruning(tmp_path):
         store.close()
 
 
+def test_audit_protocol_classification_keeps_history_and_stats_clean(tmp_path):
+    store = HubStore(tmp_path / "hub.db")
+    try:
+        k = store.issue_key("codex", "read", 10, project_mode="all")
+        now_ts = int(time.time())
+        # Historical denied row stays denied
+        store.log_audit(k["id"], "server/discover", None, "denied", "method_forbidden", 2, ts=now_ts)
+        # New protocol queries classified as protocol and excluded from tool stats
+        store.log_audit(k["id"], "server/discover", None, "ok", "protocol_compat", 1, ts=now_ts)
+        store.log_audit(k["id"], "resources/list", None, "ok", "protocol_query", 1, ts=now_ts)
+        # Normal business tool call
+        store.log_audit(k["id"], "bm_read", "alpha", "ok", None, 25, ts=now_ts)
+
+        assert len(store.query_audit(category="protocol")) == 2
+        assert len(store.query_audit(category="denied")) == 1
+        assert len(store.query_audit(category="tool")) == 1
+
+        stats = store.audit_stats()[k["id"]]
+        assert stats["total"] == 2
+        assert stats["ok"] == 1
+        assert stats["denied"] == 1
+        assert stats["protocol"] == 2
+    finally:
+        store.close()
+
+
 def test_merge_revocations_prevents_resurrection(tmp_path):
     snapshot_db = tmp_path / "snapshot.db"
     current_db = tmp_path / "current.db"

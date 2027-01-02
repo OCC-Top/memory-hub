@@ -66,6 +66,7 @@ const logged = ref(null),
   retentionDays = ref(90),
   auditAgent = ref(""),
   auditOutcome = ref(""),
+  auditCategory = ref(""),
   busy = ref(false),
   error = ref(""),
   toast = ref(""),
@@ -211,6 +212,7 @@ async function loadAudit() {
   const params = new URLSearchParams({ limit: "80" });
   if (auditAgent.value) params.set("agent_id", auditAgent.value);
   if (auditOutcome.value) params.set("outcome", auditOutcome.value);
+  if (auditCategory.value) params.set("category", auditCategory.value);
   const res = await api("audit?" + params);
   auditRows.value = res.rows;
   retentionDays.value = res.retention_days;
@@ -459,6 +461,7 @@ function exportAudit(format) {
   const params = new URLSearchParams({ format });
   if (auditAgent.value) params.set("agent_id", auditAgent.value);
   if (auditOutcome.value) params.set("outcome", auditOutcome.value);
+  if (auditCategory.value) params.set("category", auditCategory.value);
   window.open("/api/audit/export?" + params.toString(), "_blank");
 }
 function add() {
@@ -925,6 +928,7 @@ function onModalKey(e) {
               <div class="audit-title">
                 <h2>{{ t("audit.title") }}</h2>
                 <p>{{ t("audit.sub") }}</p>
+                <p class="audit-proto-note">{{ t("audit.protocolNote") }}</p>
               </div>
               <div class="row audit-tools">
                 <select
@@ -936,6 +940,16 @@ function onModalKey(e) {
                   <option v-for="k in keys" :key="k.id" :value="String(k.id)">
                     {{ k.name }} (#{{ k.id }})
                   </option>
+                </select>
+                <select
+                  v-model="auditCategory"
+                  :aria-label="t('audit.categoryFilter')"
+                  @change="run(loadAudit)"
+                >
+                  <option value="">{{ t("audit.allCategories") }}</option>
+                  <option value="tool">{{ t("audit.category.tool") }}</option>
+                  <option value="protocol">{{ t("audit.category.protocol") }}</option>
+                  <option value="denied">{{ t("audit.category.denied") }}</option>
                 </select>
                 <select
                   v-model="auditOutcome"
@@ -977,6 +991,7 @@ function onModalKey(e) {
                   <tr>
                     <th>{{ t("audit.th.time") }}</th>
                     <th>{{ t("audit.th.agent") }}</th>
+                    <th>{{ t("audit.th.category") }}</th>
                     <th>{{ t("audit.th.tool") }}</th>
                     <th>{{ t("audit.th.project") }}</th>
                     <th>{{ t("audit.th.outcome") }}</th>
@@ -988,6 +1003,24 @@ function onModalKey(e) {
                   <tr v-for="a in auditRows" :key="a.id">
                     <td>{{ time(a.ts) }}</td>
                     <td>{{ a.agent_name || "#" + (a.agent_id ?? "—") }}</td>
+                    <td>
+                      <span
+                        :class="[
+                          'pill',
+                          a.category === 'denied'
+                            ? 'bad'
+                            : a.category === 'protocol'
+                              ? 'muted'
+                              : '',
+                        ]"
+                        >{{
+                          te(
+                            "audit.category." + (a.category || "tool"),
+                            t("audit.category.tool"),
+                          )
+                        }}</span
+                      >
+                    </td>
                     <td><code>{{ a.tool }}</code></td>
                     <td>{{ a.project || t("app.empty") }}</td>
                     <td>

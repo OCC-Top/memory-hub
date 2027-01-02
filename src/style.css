@@ -1349,6 +1349,12 @@ th {
   margin-top: 2px;
 }
 
+.audit-title .audit-proto-note {
+  font-size: 12px;
+  color: var(--dim);
+  margin-top: 4px;
+}
+
 .audit-tools {
   flex-wrap: wrap;
   gap: 8px;

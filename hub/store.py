@@ -17,6 +17,16 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 
 DEFAULT_MIN_SIMILARITY = 0.38
+PROTOCOL_METHODS = ("server/discover", "resources/list", "resources/templates/list")
+
+
+def classify_audit_row(tool: str, outcome: str) -> str:
+    """Classify an audit row without modifying historical database records."""
+    if outcome == "denied":
+        return "denied"
+    if outcome == "ok" and tool in PROTOCOL_METHODS:
+        return "protocol"
+    return "tool"
 
 EMBEDDING_MODELS = [
     {
@@ -389,6 +399,7 @@ class HubStore:
         tool: str | None = None,
         project: str | None = None,
         outcome: str | None = None,
+        category: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict]:
@@ -406,6 +417,17 @@ class HubStore:
         if outcome:
             clauses.append("l.outcome = ?")
             params.append(outcome)
+        placeholders = ",".join("?" for _ in PROTOCOL_METHODS)
+        if category == "denied":
+            clauses.append("l.outcome = 'denied'")
+        elif category == "protocol":
+            clauses.append(f"l.outcome = 'ok' AND l.tool IN ({placeholders})")
+            params.extend(PROTOCOL_METHODS)
+        elif category == "tool":
+            clauses.append(
+                f"l.outcome != 'denied' AND NOT (l.outcome = 'ok' AND l.tool IN ({placeholders}))"
+            )
+            params.extend(PROTOCOL_METHODS)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         safe_limit = max(1, min(int(limit), 1000))
         safe_offset = max(0, int(offset))
@@ -421,22 +443,30 @@ class HubStore:
             """,
             (*params, safe_limit, safe_offset),
         ).fetchall()
-        return [dict(row) for row in rows]
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["category"] = classify_audit_row(item["tool"], item["outcome"])
+            result.append(item)
+        return result
 
     def audit_stats(self) -> dict[int, dict]:
+        placeholders = ",".join("?" for _ in PROTOCOL_METHODS)
         rows = self.db.execute(
-            """
+            f"""
             SELECT agent_id,
-                   COUNT(*) AS total,
-                   SUM(CASE WHEN outcome='ok' THEN 1 ELSE 0 END) AS ok,
+                   SUM(CASE WHEN NOT (outcome='ok' AND tool IN ({placeholders})) THEN 1 ELSE 0 END) AS total,
+                   SUM(CASE WHEN outcome='ok' AND tool NOT IN ({placeholders}) THEN 1 ELSE 0 END) AS ok,
                    SUM(CASE WHEN outcome='denied' THEN 1 ELSE 0 END) AS denied,
                    SUM(CASE WHEN outcome='upstream_error' THEN 1 ELSE 0 END) AS upstream_error,
-                   CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_ms,
+                   SUM(CASE WHEN outcome='ok' AND tool IN ({placeholders}) THEN 1 ELSE 0 END) AS protocol,
+                   CAST(ROUND(AVG(CASE WHEN NOT (outcome='ok' AND tool IN ({placeholders})) THEN duration_ms END)) AS INTEGER) AS avg_ms,
                    MAX(ts) AS last_ts
             FROM audit_logs
             WHERE agent_id IS NOT NULL
             GROUP BY agent_id
-            """
+            """,
+            (*PROTOCOL_METHODS, *PROTOCOL_METHODS, *PROTOCOL_METHODS, *PROTOCOL_METHODS),
         ).fetchall()
         return {
             int(row["agent_id"]): {
@@ -444,6 +474,7 @@ class HubStore:
                 "ok": int(row["ok"] or 0),
                 "denied": int(row["denied"] or 0),
                 "upstream_error": int(row["upstream_error"] or 0),
+                "protocol": int(row["protocol"] or 0),
                 "avg_ms": int(row["avg_ms"] or 0),
                 "last_ts": row["last_ts"],
             }
