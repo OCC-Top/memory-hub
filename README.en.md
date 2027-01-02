@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | English | [Français](README.fr.md)
 
-[![Release](https://img.shields.io/badge/release-v1.1.2-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
+[![Release](https://img.shields.io/badge/release-v1.1.3-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
 [![License](https://img.shields.io/badge/license-MITNC--1.1-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13+-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-22+-339933.svg)](https://nodejs.org/)
@@ -49,7 +49,34 @@ AI Agents (HTTPS + Bearer Token) ─► Memory Hub (FastAPI + Vue 3 + SQLite)
 | **Read-Only DB Pool** (asyncpg) | Note listings, metrics, and graph relations | Enforces `default_transaction_read_only=on` and pinned PostgreSQL leaf-certificate TLS verification |
 | **Local State Store** (SQLite) | Token hashes, project scopes, audit logs, and admin sessions | Persisted in a dedicated volume; container runs as UID `1000` with a read-only rootfs and no host privileges |
 
-## Quick Start (Docker Compose)
+## Multilingual Embedding Model Selection
+
+The embedding model is chosen **during installation** via `./install.sh` based on your host RAM, keeping the web container least-privilege. To switch later, run `scripts/switch_model.py` on the host and reindex upstream Basic Memory vectors.
+
+| Model | Dims | Recommended RAM | Disk | Recommended `semantic_min_similarity` | Best fit |
+| --- | --- | --- | --- | --- | --- |
+| `MiniLM-L12-v2` (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`) | 384 | 0.5–1 GB | ~470 MB | `0.38` | Low-RAM hosts / entry NAS, fast & light |
+| `paraphrase-multilingual-mpnet-base-v2` | 768 | 1.2–2 GB | ~1.1 GB | `0.42` | 4 GB+ RAM hosts, balanced quality |
+| `intfloat/multilingual-e5-large` | 1024 | 2.5–4 GB | ~2.2 GB | `0.72` | 8 GB+ RAM hosts, strongest ZH/EN/FR short-term alignment |
+
+> You can still tune `semantic_min_similarity` live inside the Library search bar, and click **Show notes below threshold** whenever a query returns zero hits.
+
+## Quick Start (Release Installer)
+
+Download the pre-built release bundle and checksum file from [Releases](https://github.com/OCC-Top/memory-hub/releases/latest):
+
+```bash
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.1.3/memory-hub-v1.1.3.tar.gz
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.1.3/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+tar -xzf memory-hub-v1.1.3.tar.gz
+cd memory-hub-v1.1.3
+chmod +x install.sh
+./install.sh
+```
+
+`install.sh` detects host RAM, recommends a multilingual model, writes `compose.yaml` and `.env`, and initializes the admin password as a salted `scrypt` hash (never plaintext on disk).
 
 ### 1. Prerequisites
 

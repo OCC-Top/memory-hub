@@ -1721,6 +1721,11 @@ label.inline {
   border-color: var(--accent-ring);
 }
 
+.model-card.active-readonly {
+  margin-top: 8px;
+  cursor: default;
+}
+
 .model-card-top {
   gap: 8px;
   flex-wrap: wrap;

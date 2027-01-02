@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README.en.md) | Français
 
-[![Release](https://img.shields.io/badge/release-v1.1.2-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
+[![Release](https://img.shields.io/badge/release-v1.1.3-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
 [![License](https://img.shields.io/badge/license-MITNC--1.1-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13+-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-22+-339933.svg)](https://nodejs.org/)
@@ -49,7 +49,34 @@ Agents IA (HTTPS + Jeton Bearer) ───────► Memory Hub (FastAPI + 
 | **Pool PostgreSQL lecture seule** (asyncpg) | Listes de notes, métriques et relations du graphe | Impose `default_transaction_read_only=on` et la vérification TLS par certificat feuille épinglé |
 | **Stockage d'état local** (SQLite) | Empreintes de jetons, périmètres de projet, journaux d'audit et sessions | Volume dédié ; conteneur exécuté sous l'UID `1000` avec système de fichiers racine en lecture seule et sans privilèges hôte |
 
-## Démarrage rapide (Docker Compose)
+## Choix du modèle multilingue (selon le matériel)
+
+Le modèle d’embedding est choisi **lors de l’installation** via `./install.sh` en fonction de la RAM disponible. Pour en changer ultérieurement, exécutez `scripts/switch_model.py` sur l’hôte puis réindexez Basic Memory.
+
+| Modèle | Dim. | RAM rec. | Disque | `semantic_min_similarity` rec. | Usage |
+| --- | --- | --- | --- | --- | --- |
+| `MiniLM-L12-v2` (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`) | 384 | 0,5–1 Go | ~470 Mo | `0.38` | Machines modestes / NAS léger |
+| `paraphrase-multilingual-mpnet-base-v2` | 768 | 1,2–2 Go | ~1,1 Go | `0.42` | 4 Go+ de RAM, bon équilibre |
+| `intfloat/multilingual-e5-large` | 1024 | 2,5–4 Go | ~2,2 Go | `0.72` | 8 Go+ de RAM, meilleur alignement ZH/EN/FR |
+
+> Le seuil `semantic_min_similarity` reste ajustable à chaud dans la barre de recherche, avec un bouton **Afficher les notes sous le seuil** si aucun résultat ne correspond.
+
+## Démarrage rapide (Installateur officiel)
+
+Téléchargez l’archive précompilée et son fichier de contrôle depuis [Releases](https://github.com/OCC-Top/memory-hub/releases/latest) :
+
+```bash
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.1.3/memory-hub-v1.1.3.tar.gz
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.1.3/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+tar -xzf memory-hub-v1.1.3.tar.gz
+cd memory-hub-v1.1.3
+chmod +x install.sh
+./install.sh
+```
+
+`install.sh` détecte la mémoire disponible, guide le choix du modèle, génère `compose.yaml` et `.env`, et initialise le mot de passe administrateur en hachage `scrypt` salé (jamais en clair sur disque).
 
 ### 1. Prérequis
 

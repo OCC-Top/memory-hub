@@ -6,7 +6,7 @@
 
 简体中文 | [English](README.en.md) | [Français](README.fr.md)
 
-[![Release](https://img.shields.io/badge/release-v1.1.2-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
+[![Release](https://img.shields.io/badge/release-v1.1.3-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
 [![License](https://img.shields.io/badge/license-MITNC--1.1-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13+-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-22+-339933.svg)](https://nodejs.org/)
@@ -49,7 +49,34 @@ AI Agents (HTTPS + Bearer Token) ─► Memory Hub (FastAPI + Vue 3 + SQLite)
 | **只读数据库池**（asyncpg） | 列表、统计与图谱关系查询 | 默认启用 `default_transaction_read_only=on` 与服务端叶证书固定验证 |
 | **本地状态库**（SQLite） | 令牌摘要、授权范围、审计日志与管理员会话 | 持久化于独立目录；容器以 UID `1000`、只读根文件系统运行，无宿主机管理权限 |
 
-## 快速开始（Docker Compose）
+## 多语言向量模型选择（按硬件配置）
+
+多语言向量模型在**安装阶段**通过 `./install.sh` 结合主机内存自动推荐并选择，避免网页容器越权修改上游数据库。若需在安装后更换模型，可在宿主机运行 `scripts/switch_model.py` 并重建上游 Basic Memory 向量索引。
+
+| 模型 | 维度 | 建议内存 | 磁盘占用 | 推荐 `semantic_min_similarity` | 适用场景 |
+| --- | --- | --- | --- | --- | --- |
+| `MiniLM-L12-v2`（`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`） | 384 | 0.5–1 GB | ~470 MB | `0.38` | 低内存设备 / 入门 NAS，轻量快速 |
+| `paraphrase-multilingual-mpnet-base-v2` | 768 | 1.2–2 GB | ~1.1 GB | `0.42` | 4 GB+ 内存设备，语义均衡 |
+| `intfloat/multilingual-e5-large` | 1024 | 2.5–4 GB | ~2.2 GB | `0.72` | 8 GB+ 内存设备，中/英/法短词与长句对齐最强 |
+
+> 记忆库内仍可随时微调当前模型的 `semantic_min_similarity` 阈值；当无匹配结果时，可点击「展示低于阈值的笔记」临时放宽召回。
+
+## 快速开始（发行版安装脚本）
+
+从 [Releases](https://github.com/OCC-Top/memory-hub/releases/latest) 下载预构建安装包与校验文件：
+
+```bash
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.1.3/memory-hub-v1.1.3.tar.gz
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.1.3/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+tar -xzf memory-hub-v1.1.3.tar.gz
+cd memory-hub-v1.1.3
+chmod +x install.sh
+./install.sh
+```
+
+`install.sh` 会自动检测主机内存并引导选择多语言模型、默认阈值、`PUBLIC_HOSTS`、`ALLOW_NETS`、`BM_NETWORK`，生成 `compose.yaml` 与 `.env`，并通过 `scrypt` 加盐哈希设置初始管理密码（不在磁盘保存明文密码）。
 
 ### 1. 前置条件
 
