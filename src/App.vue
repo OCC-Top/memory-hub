@@ -34,12 +34,14 @@ import {
   Inbox,
   Link2,
   LockKeyhole,
+  SlidersHorizontal,
 } from "@lucide/vue";
 import MarkdownIt from "markdown-it";
 import DOMPurify from "dompurify";
 import LoginView from "./components/LoginView.vue";
 import PrefSwitcher from "./components/PrefSwitcher.vue";
 import LinkModal from "./components/LinkModal.vue";
+import SearchSettingsModal from "./components/SearchSettingsModal.vue";
 import { useI18n } from "./i18n/index.js";
 const GraphView = defineAsyncComponent(() => import("./GraphView.vue"));
 
@@ -85,7 +87,17 @@ const rows = ref([]),
   chosen = ref(null),
   graphVersion = ref(0),
   linkState = ref({ open: false, source: null, target: null }),
-  pwForm = ref({ current: "", next: "", confirm: "" });
+  pwForm = ref({ current: "", next: "", confirm: "" }),
+  relaxedSearch = ref(false),
+  searchSettingsOpen = ref(false),
+  searchSettings = ref({
+    min_similarity: 0.38,
+    preferred_model: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    active_model: null,
+    active_dimensions: null,
+    models: [],
+    switch_command: "",
+  });
 
 const render = (s) =>
   DOMPurify.sanitize(
@@ -182,13 +194,15 @@ function close() {
   pwForm.value = { current: "", next: "", confirm: "" };
   error.value = "";
 }
-async function list() {
+async function list(opts = {}) {
   const q = query.value.trim(),
     p = { project: project.value, page: page.value };
-  const r = await api(
-    (q ? "search?" : "notes?") +
-      new URLSearchParams(q ? { ...p, q, mode: mode.value } : p),
-  );
+  if (q) {
+    p.q = q;
+    p.mode = mode.value;
+    if (opts.minSim != null) p.min_similarity = opts.minSim;
+  }
+  const r = await api((q ? "search?" : "notes?") + new URLSearchParams(p));
   rows.value = r.rows;
   more.value = r.more;
   note.value = null;
@@ -208,6 +222,11 @@ async function refresh() {
     project.value = s.projects[0]?.name || "main";
   keys.value = await api("keys");
   backup.value = await api("backup");
+  try {
+    searchSettings.value = await api("search/settings");
+  } catch {
+    /* keep defaults if endpoint unavailable */
+  }
   if (tab.value === 4) await loadAudit();
   await list();
   logged.value = true;
@@ -259,6 +278,7 @@ function go(i, p = project.value) {
     tab.value = i;
     project.value = p;
     query.value = "";
+    relaxedSearch.value = false;
     page.value = 1;
     rows.value = [];
     note.value = null;
@@ -267,9 +287,26 @@ function go(i, p = project.value) {
 }
 function find(n = 1) {
   run(async () => {
+    relaxedSearch.value = false;
     page.value = n;
     await list();
   });
+}
+function findBelowThreshold() {
+  run(async () => {
+    relaxedSearch.value = true;
+    page.value = 1;
+    await list({ minSim: 0.05 });
+  });
+}
+function onSearchSettingsSaved(updated) {
+  searchSettings.value = updated;
+  notify(t("searchSettings.saved"));
+  if (query.value.trim() && tab.value === 1) {
+    relaxedSearch.value = false;
+    page.value = 1;
+    run(list);
+  }
 }
 function open(r) {
   run(async () => {
@@ -655,6 +692,16 @@ function onModalKey(e) {
               <option value="vector">{{ t("library.vector") }}</option>
               <option value="text">{{ t("library.text") }}</option>
             </select>
+            <button
+              type="button"
+              class="secondary sim-btn"
+              :title="t('library.settings')"
+              :aria-label="t('library.settings')"
+              @click="searchSettingsOpen = true"
+            >
+              <SlidersHorizontal />
+              <span class="hide-sm num">≥ {{ Number(searchSettings.min_similarity).toFixed(2) }}</span>
+            </button>
             <button class="primary" :disabled="busy">
               <Search class="only-sm" /><span class="hide-sm">{{
                 t("library.search")
@@ -663,6 +710,13 @@ function onModalKey(e) {
           </form>
           <div class="library card" :class="{ reading: note }">
             <div class="list">
+              <div v-if="relaxedSearch && rows.length" class="row relaxed-bar">
+                <span>{{ t("library.relaxedBanner", { sim: "0.05" }) }}</span>
+                <div class="spacer"></div>
+                <button class="chip-btn" type="button" @click="find(1)">
+                  {{ t("library.restoreThreshold") }}
+                </button>
+              </div>
               <button
                 class="item"
                 v-for="(r, i) in rows"
@@ -680,6 +734,15 @@ function onModalKey(e) {
               <div class="empty" v-if="!rows.length">
                 <Inbox />
                 <p>{{ t("library.noMatch") }}</p>
+                <button
+                  v-if="query.trim() && mode !== 'text' && !relaxedSearch"
+                  class="secondary sm"
+                  type="button"
+                  :disabled="busy"
+                  @click="findBelowThreshold"
+                >
+                  {{ t("library.showBelowThreshold") }}
+                </button>
               </div>
               <div class="row pages" v-if="more || page > 1">
                 <button
@@ -1110,6 +1173,14 @@ function onModalKey(e) {
       </div>
     </div>
   </template>
+  <SearchSettingsModal
+    :open="searchSettingsOpen"
+    :settings="searchSettings"
+    :api="api"
+    @close="searchSettingsOpen = false"
+    @saved="onSearchSettingsSaved"
+    @copy="copy"
+  />
   <LinkModal
     :open="linkState.open"
     :project="project"

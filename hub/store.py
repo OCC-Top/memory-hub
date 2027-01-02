@@ -16,6 +16,40 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 
+DEFAULT_MIN_SIMILARITY = 0.38
+
+EMBEDDING_MODELS = [
+    {
+        "id": "minilm-l12",
+        "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        "label": "MiniLM-L12-v2",
+        "dimensions": 384,
+        "ram_hint": "0.5–1 GB",
+        "disk_mb": 470,
+        "recommended_min_similarity": 0.38,
+    },
+    {
+        "id": "mpnet-base",
+        "model": "sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
+        "label": "paraphrase-multilingual-mpnet-base-v2",
+        "dimensions": 768,
+        "ram_hint": "1.2–2 GB",
+        "disk_mb": 1100,
+        "recommended_min_similarity": 0.42,
+    },
+    {
+        "id": "multilingual-e5-large",
+        "model": "intfloat/multilingual-e5-large",
+        "label": "intfloat/multilingual-e5-large",
+        "dimensions": 1024,
+        "ram_hint": "2.5–4 GB",
+        "disk_mb": 2240,
+        "recommended_min_similarity": 0.72,
+    },
+]
+EMBEDDING_MODEL_NAMES = {m["model"] for m in EMBEDDING_MODELS}
+EMBEDDING_BY_DIMS = {m["dimensions"]: m["model"] for m in EMBEDDING_MODELS}
+
 
 def now() -> int:
     return int(time.time())
@@ -442,6 +476,48 @@ class HubStore:
         cutoff = now() - keep_days * 86400
         cur = self.db.execute("DELETE FROM audit_logs WHERE ts < ?", (cutoff,))
         return int(cur.rowcount or 0)
+
+    # --- Search & Embedding Model Preferences ---
+
+    def get_min_similarity(self) -> float:
+        row = self.db.execute(
+            "SELECT value FROM settings WHERE key='search_min_similarity'"
+        ).fetchone()
+        if not row:
+            return DEFAULT_MIN_SIMILARITY
+        try:
+            val = float(row["value"])
+            return round(max(0.05, min(val, 0.95)), 2)
+        except ValueError:
+            return DEFAULT_MIN_SIMILARITY
+
+    def set_min_similarity(self, value: float) -> float:
+        val = round(max(0.05, min(float(value), 0.95)), 2)
+        self.db.execute(
+            "INSERT INTO settings(key, value) VALUES('search_min_similarity', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"{val:.2f}",),
+        )
+        return val
+
+    def get_preferred_model(self) -> str | None:
+        row = self.db.execute(
+            "SELECT value FROM settings WHERE key='embedding_model'"
+        ).fetchone()
+        if not row:
+            return None
+        val = str(row["value"])
+        return val if val in EMBEDDING_MODEL_NAMES else None
+
+    def set_preferred_model(self, model: str) -> str:
+        if model not in EMBEDDING_MODEL_NAMES:
+            raise ValueError("不支持的向量模型")
+        self.db.execute(
+            "INSERT INTO settings(key, value) VALUES('embedding_model', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (model,),
+        )
+        return model
 
 
 def merge_revocations_into(target_db_path: str | Path, source_db_path: str | Path) -> int:

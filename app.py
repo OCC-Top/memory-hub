@@ -36,7 +36,13 @@ from hub.authz import (
 from hub.backup import read_backup_status
 from hub.graph import GraphPermissionError, fetch_project_graph
 from hub.relations import add_relation_line, parse_relations, remove_relation_line
-from hub.store import HubStore, now
+from hub.store import (
+    EMBEDDING_BY_DIMS,
+    EMBEDDING_MODEL_NAMES,
+    EMBEDDING_MODELS,
+    HubStore,
+    now,
+)
 
 os.umask(0o077)
 config = Path(os.getenv("CONFIG", "/config"))
@@ -307,13 +313,75 @@ async def notes(project: str, page: int = 1):
 
 @app.get("/api/search")
 async def search(
-    project: str, q: str, mode: Literal["hybrid", "vector", "text"], page: int = 1
+    project: str,
+    q: str,
+    mode: Literal["hybrid", "vector", "semantic", "text"],
+    page: int = 1,
+    min_similarity: float | None = None,
 ):
-    result = await bm(
-        "search", project=project, query=q, mode=mode, page=page, page_size=30
+    upstream_mode = "semantic" if mode == "vector" else mode
+    opts: dict = dict(
+        project=project, query=q, mode=upstream_mode, page=page, page_size=30
     )
+    effective_sim: float | None = None
+    if upstream_mode != "text":
+        if min_similarity is not None:
+            effective_sim = round(max(0.0, min(float(min_similarity), 1.0)), 3)
+        else:
+            effective_sim = store.get_min_similarity()
+        opts["min_similarity"] = effective_sim
+    result = await bm("search", **opts)
     rows = result["results"]
-    return {"rows": rows, "more": len(rows) >= 30}
+    return {
+        "rows": rows,
+        "more": len(rows) >= 30,
+        "min_similarity": effective_sim,
+        "mode": upstream_mode,
+    }
+
+
+async def _search_settings_payload() -> dict:
+    row = await app.state.pool.fetchrow(
+        "SELECT max(embedding_dims) AS dimensions, count(*) AS vectors FROM search_vector_embeddings"
+    )
+    dims = int(row["dimensions"]) if row and row["dimensions"] is not None else None
+    vectors = int(row["vectors"]) if row and row["vectors"] is not None else 0
+    active_model = EMBEDDING_BY_DIMS.get(dims) if dims else None
+    preferred = store.get_preferred_model() or active_model or EMBEDDING_MODELS[0]["model"]
+    min_sim = store.get_min_similarity()
+    return {
+        "min_similarity": min_sim,
+        "preferred_model": preferred,
+        "active_model": active_model,
+        "active_dimensions": dims,
+        "vectors": vectors,
+        "models": EMBEDDING_MODELS,
+        "switch_command": (
+            f"python3 scripts/switch_model.py --model {preferred} "
+            f"--min-similarity {min_sim:.2f}"
+        ),
+    }
+
+
+@app.get("/api/search/settings")
+async def get_search_settings():
+    return await _search_settings_payload()
+
+
+class SearchSettingsUpdate(BaseModel):
+    min_similarity: float | None = Field(default=None, ge=0.05, le=0.95)
+    preferred_model: str | None = None
+
+
+@app.post("/api/search/settings")
+async def update_search_settings(item: SearchSettingsUpdate):
+    if item.min_similarity is not None:
+        store.set_min_similarity(item.min_similarity)
+    if item.preferred_model is not None:
+        if item.preferred_model not in EMBEDDING_MODEL_NAMES:
+            raise HTTPException(400, "不支持的向量模型")
+        store.set_preferred_model(item.preferred_model)
+    return await _search_settings_payload()
 
 
 @app.get("/api/read")

@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 class FakePool:
     def __init__(self, *, deny_relation: bool = False):
         self.deny_relation = deny_relation
+        self.dimensions = 384
+        self.vectors = 38
         self.projects = [
             {"id": 1, "name": "alpha", "external_id": "ext-alpha", "is_default": True},
             {"id": 2, "name": "beta", "external_id": "ext-beta", "is_default": False},
@@ -39,6 +41,12 @@ class FakePool:
                 raise PermissionError("permission denied for table relation")
             return self.relations
         return []
+
+    async def fetchrow(self, sql, *args):
+        q = " ".join(sql.split()).lower()
+        if "search_vector_embeddings" in q:
+            return {"dimensions": self.dimensions, "vectors": self.vectors}
+        return None
 
 
 class FakeHttp:
@@ -379,3 +387,53 @@ def test_admin_password_change_and_no_plaintext_in_db(hub_client, tmp_path):
     assert client.post("/api/logout", json={}).status_code == 200
     assert client.post("/api/login", json={"password": old_pw}).status_code == 401
     assert client.post("/api/login", json={"password": new_pw}).status_code == 200
+
+
+def test_search_settings_and_below_threshold_override(hub_client, monkeypatch):
+    client, app_mod, _, _ = hub_client
+    captured = []
+
+    async def fake_bm(tool, **kwargs):
+        captured.append((tool, kwargs))
+        return {"results": []}
+
+    monkeypatch.setattr(app_mod, "bm", fake_bm)
+
+    # Default settings expose all 3 curated multilingual models + active_model
+    s = client.get("/api/search/settings")
+    assert s.status_code == 200
+    body = s.json()
+    assert len(body["models"]) == 3
+    assert body["active_dimensions"] == 384
+    assert body["active_model"] == "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+    # Update min_similarity and preferred_model
+    upd = client.post(
+        "/api/search/settings",
+        json={
+            "min_similarity": 0.45,
+            "preferred_model": "intfloat/multilingual-e5-large",
+        },
+    )
+    assert upd.status_code == 200
+    assert upd.json()["min_similarity"] == 0.45
+    assert upd.json()["preferred_model"] == "intfloat/multilingual-e5-large"
+    assert "multilingual-e5-large" in upd.json()["switch_command"]
+
+    # Reject unknown model
+    bad = client.post(
+        "/api/search/settings", json={"preferred_model": "unknown/model"}
+    )
+    assert bad.status_code == 400
+
+    # /api/search maps vector -> semantic and passes saved min_similarity
+    r = client.get("/api/search?project=alpha&q=nom&mode=vector")
+    assert r.status_code == 200
+    assert captured[-1][1]["mode"] == "semantic"
+    assert captured[-1][1]["min_similarity"] == 0.45
+
+    # Explicit min_similarity override (e.g. "show below threshold" button)
+    r2 = client.get("/api/search?project=alpha&q=nom&mode=hybrid&min_similarity=0.05")
+    assert r2.status_code == 200
+    assert captured[-1][1]["mode"] == "hybrid"
+    assert captured[-1][1]["min_similarity"] == 0.05
