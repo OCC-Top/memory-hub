@@ -28,153 +28,133 @@ const filterKeys = ["all", "bidirectional", "isolated", "broken"];
 let cy = null;
 let loadedNodes = new Map();
 let loadedEdges = new Map();
+let hoveredId = null;
+let declutterRaf = 0;
+let lastFontZoom = -1;
 
-function cyStyle(isDark) {
-  if (isDark) {
-    return [
-      {
-        selector: "node",
-        style: {
-          label: "data(label)",
-          "font-size": 11,
-          color: "#e6edf2",
-          "text-valign": "bottom",
-          "text-margin-y": 6,
-          "background-color": "#22c3e6",
-          "border-color": "#6be2f8",
-          "border-width": 1.5,
-          width: 22,
-          height: 22,
-          "text-max-width": 120,
-          "text-wrap": "ellipsis",
-        },
-      },
-      {
-        selector: 'node[kind = "isolated"]',
-        style: {
-          "background-color": "#2b210e",
-          "border-color": "#f0b248",
-          "border-width": 2,
-          color: "#e6edf2",
-        },
-      },
-      {
-        selector: 'node[kind = "broken"]',
-        style: {
-          shape: "diamond",
-          "background-color": "#2c1416",
-          "border-color": "#f26c67",
-          "border-width": 2,
-          "border-style": "dashed",
-          color: "#f58b87",
-        },
-      },
-      {
-        selector: "node:selected",
-        style: {
-          "border-color": "#8ceeff",
-          "border-width": 3,
-          "overlay-color": "#22c3e6",
-          "overlay-opacity": 0.22,
-          "overlay-padding": 5,
-        },
-      },
-      {
-        selector: "edge",
-        style: {
-          width: 1.5,
-          "line-color": "#3d525c",
-          "target-arrow-color": "#3d525c",
-          "target-arrow-shape": "triangle",
-          "curve-style": "bezier",
-          "arrow-scale": 0.85,
-        },
-      },
-      {
-        selector: "edge[?bidirectional]",
-        style: {
-          width: 2.5,
-          "line-color": "#22c3e6",
-          "target-arrow-color": "#22c3e6",
-          "source-arrow-color": "#22c3e6",
-          "source-arrow-shape": "triangle",
-        },
-      },
-      {
-        selector: "edge[?broken]",
-        style: {
-          "line-style": "dashed",
-          "line-color": "#e0625d",
-          "target-arrow-color": "#e0625d",
-        },
-      },
-    ];
-  }
+function cyStyle(isDark, fontSize = 10.5, maxW = 100) {
+  const palette = isDark
+    ? {
+        canvas: "#0c0f12",
+        dot: "#38d6f5",
+        dotBorder: "#b5f4ff",
+        dotGlow: "#22c3e6",
+        dotGlowOpacity: 0.32,
+        iso: "#f0b248",
+        isoBorder: "#fde3ad",
+        isoGlow: "#f0b248",
+        brk: "#f26c67",
+        brkBg: "#2c1416",
+        brkGlow: "#f26c67",
+        label: "#dce6ed",
+        labelFocus: "#ffffff",
+        brkLabel: "#f59894",
+        edge: "#4a6370",
+        edgeBi: "#22c3e6",
+        edgeBrk: "#e0625d",
+      }
+    : {
+        canvas: "#f9f7f2",
+        dot: "#0ea5c6",
+        dotBorder: "#dff7fc",
+        dotGlow: "#1fb6d5",
+        dotGlowOpacity: 0.24,
+        iso: "#c88622",
+        isoBorder: "#fef4dc",
+        isoGlow: "#d99a36",
+        brk: "#c43b37",
+        brkBg: "#fdeceb",
+        brkGlow: "#d45550",
+        label: "#26363d",
+        labelFocus: "#0c181d",
+        brkLabel: "#b4322e",
+        edge: "#9ab0b8",
+        edgeBi: "#0d9ab8",
+        edgeBrk: "#d45550",
+      };
+
   return [
     {
       selector: "node",
       style: {
         label: "data(label)",
-        "font-size": 11,
-        color: "#162024",
+        "font-size": fontSize,
+        "font-weight": 500,
+        color: palette.label,
         "text-valign": "bottom",
+        "text-halign": "center",
         "text-margin-y": 6,
-        "background-color": "#0d9ab8",
-        "border-color": "#087c96",
-        "border-width": 1.5,
-        width: 22,
-        height: 22,
-        "text-max-width": 120,
+        "text-max-width": maxW,
         "text-wrap": "ellipsis",
+        "text-opacity": 0.86,
+        "text-background-color": palette.canvas,
+        "text-background-opacity": 0.72,
+        "text-background-padding": 2,
+        "text-background-shape": "roundrectangle",
+        "background-color": palette.dot,
+        "border-color": palette.dotBorder,
+        "border-width": 1.2,
+        width: "mapData(degree, 0, 10, 7, 13)",
+        height: "mapData(degree, 0, 10, 7, 13)",
+        "underlay-color": palette.dotGlow,
+        "underlay-padding": 5,
+        "underlay-opacity": palette.dotGlowOpacity,
+        "underlay-shape": "ellipse",
+        "transition-property": "opacity, text-opacity, underlay-padding, underlay-opacity",
+        "transition-duration": 140,
       },
     },
     {
       selector: 'node[kind = "isolated"]',
       style: {
-        "background-color": "#fdf1d6",
-        "border-color": "#b87414",
-        "border-width": 2,
+        width: 6.5,
+        height: 6.5,
+        "background-color": palette.iso,
+        "border-color": palette.isoBorder,
+        "border-width": 1,
+        "underlay-color": palette.isoGlow,
+        "underlay-padding": 4,
+        "underlay-opacity": isDark ? 0.24 : 0.2,
       },
     },
     {
       selector: 'node[kind = "broken"]',
       style: {
         shape: "diamond",
-        "background-color": "#fdeceb",
-        "border-color": "#c43b37",
-        "border-width": 2,
+        width: 8,
+        height: 8,
+        "background-color": palette.brkBg,
+        "border-color": palette.brk,
+        "border-width": 1.5,
         "border-style": "dashed",
-        color: "#b4322e",
-      },
-    },
-    {
-      selector: "node:selected",
-      style: {
-        "border-color": "#065e73",
-        "border-width": 3,
-        "overlay-color": "#1fb6d5",
-        "overlay-opacity": 0.16,
-        "overlay-padding": 5,
+        "underlay-color": palette.brkGlow,
+        "underlay-padding": 4,
+        "underlay-opacity": 0.2,
+        color: palette.brkLabel,
       },
     },
     {
       selector: "edge",
       style: {
-        width: 1.5,
-        "line-color": "#95aeb7",
-        "target-arrow-color": "#95aeb7",
+        width: 0.9,
+        opacity: 0.48,
+        "line-color": palette.edge,
+        "target-arrow-color": palette.edge,
         "target-arrow-shape": "triangle",
         "curve-style": "bezier",
-        "arrow-scale": 0.85,
+        "arrow-scale": 0.55,
+        "transition-property": "opacity, width",
+        "transition-duration": 140,
       },
     },
     {
       selector: "edge[?bidirectional]",
       style: {
-        width: 2.5,
-        "line-color": "#0d9ab8",
-        "target-arrow-color": "#0d9ab8",
-        "source-arrow-color": "#0d9ab8",
+        width: 1.5,
+        opacity: 0.78,
+        "line-color": palette.edgeBi,
+        "target-arrow-color": palette.edgeBi,
+        "source-arrow-color": palette.edgeBi,
         "source-arrow-shape": "triangle",
       },
     },
@@ -182,11 +162,178 @@ function cyStyle(isDark) {
       selector: "edge[?broken]",
       style: {
         "line-style": "dashed",
-        "line-color": "#d45550",
-        "target-arrow-color": "#d45550",
+        opacity: 0.58,
+        "line-color": palette.edgeBrk,
+        "target-arrow-color": palette.edgeBrk,
+      },
+    },
+    {
+      selector: "node.label-hidden",
+      style: {
+        "text-opacity": 0,
+        "text-background-opacity": 0,
+      },
+    },
+    {
+      selector: ".dimmed",
+      style: {
+        opacity: 0.2,
+      },
+    },
+    {
+      selector: "node.neighbor",
+      style: {
+        opacity: 1,
+        "underlay-padding": 6.5,
+        "underlay-opacity": isDark ? 0.42 : 0.3,
+        "text-opacity": 0.96,
+      },
+    },
+    {
+      selector: "edge.neighbor",
+      style: {
+        opacity: 0.92,
+        width: 1.4,
+      },
+    },
+    {
+      selector: "node.focused, node:selected",
+      style: {
+        opacity: 1,
+        "underlay-padding": 9,
+        "underlay-opacity": isDark ? 0.52 : 0.38,
+        "border-width": 2,
+        color: palette.labelFocus,
+        "font-weight": 600,
+        "text-opacity": 1,
+        "text-background-opacity": 0.92,
+        "text-max-width": 220,
+        "z-index": 999,
       },
     },
   ];
+}
+
+function getActiveFocusNode() {
+  if (!cy) return null;
+  if (hoveredId) {
+    const n = cy.getElementById(hoveredId);
+    if (n && n.length) return n;
+  }
+  if (selected.value) {
+    const n = cy.getElementById(selected.value.id);
+    if (n && n.length) return n;
+  }
+  return null;
+}
+
+function applyFocusHighlight() {
+  if (!cy) return;
+  const focus = getActiveFocusNode();
+  cy.batch(() => {
+    cy.elements().removeClass("dimmed neighbor focused");
+    if (!focus) return;
+    const hood = focus.closedNeighborhood();
+    cy.elements().difference(hood).addClass("dimmed");
+    hood.addClass("neighbor");
+    focus.addClass("focused");
+  });
+}
+
+function updateAdaptiveLabels(forceFont = false) {
+  declutterRaf = 0;
+  if (!cy) return;
+  const z = cy.zoom();
+  const fontSize = Math.max(
+    8.5,
+    Math.min(11.5, 10.5 / Math.pow(Math.max(z, 0.35), 0.35)),
+  );
+  const maxW = z < 0.7 ? 74 : z < 1.2 ? 104 : 150;
+  const renderedFont = fontSize * z;
+
+  if (forceFont || Math.abs(z - lastFontZoom) > 0.06) {
+    lastFontZoom = z;
+    cy.style(cyStyle(resolvedTheme.value === "dark", fontSize, maxW)).update();
+  }
+
+  const focus = getActiveFocusNode();
+  const focusHood = focus ? focus.closedNeighborhood("node") : null;
+
+  const nodes = cy
+    .nodes()
+    .toArray()
+    .sort((a, b) => {
+      const pa =
+        (focus && a.id() === focus.id() ? 1000 : 0) +
+        (focusHood && focusHood.contains(a) ? 200 : 0) +
+        (a.data("degree") || 0) * 10;
+      const pb =
+        (focus && b.id() === focus.id() ? 1000 : 0) +
+        (focusHood && focusHood.contains(b) ? 200 : 0) +
+        (b.data("degree") || 0) * 10;
+      return pb - pa;
+    });
+
+  const placed = [];
+  const padX = 10;
+  const padY = 5;
+
+  cy.batch(() => {
+    for (const node of nodes) {
+      const isFocused = Boolean(focus && node.id() === focus.id());
+      const isNeighbor = Boolean(focusHood && focusHood.contains(node));
+
+      if (
+        z < 0.45 &&
+        !isFocused &&
+        !isNeighbor &&
+        (node.data("degree") || 0) < 2
+      ) {
+        node.addClass("label-hidden");
+        continue;
+      }
+
+      const pos = node.renderedPosition();
+      const r = (node.renderedOuterHeight() || 8) / 2;
+      const label = String(node.data("label") || "");
+      let units = 0;
+      for (const ch of label) units += ch.charCodeAt(0) > 255 ? 1.05 : 0.6;
+      const estW = Math.min(maxW * z, Math.max(22, units * renderedFont));
+      const boxW = estW + padX;
+      const boxH = renderedFont * 1.45 + padY;
+      const top = pos.y + r + 3;
+      const box = {
+        x1: pos.x - boxW / 2,
+        x2: pos.x + boxW / 2,
+        y1: top,
+        y2: top + boxH,
+      };
+
+      const collides =
+        !isFocused &&
+        placed.some(
+          (b) =>
+            !(
+              box.x2 < b.x1 ||
+              box.x1 > b.x2 ||
+              box.y2 < b.y1 ||
+              box.y1 > b.y2
+            ),
+        );
+
+      if (collides) {
+        node.addClass("label-hidden");
+      } else {
+        node.removeClass("label-hidden");
+        placed.push(box);
+      }
+    }
+  });
+}
+
+function scheduleDeclutter(forceFont = false) {
+  if (declutterRaf) cancelAnimationFrame(declutterRaf);
+  declutterRaf = requestAnimationFrame(() => updateAdaptiveLabels(forceFont));
 }
 
 function buildElements() {
@@ -236,24 +383,62 @@ function renderCy() {
     cy.destroy();
     cy = null;
   }
+  hoveredId = null;
+  lastFontZoom = -1;
+
   cy = cytoscape({
     container: container.value,
     elements: buildElements(),
     style: cyStyle(resolvedTheme.value === "dark"),
+    minZoom: 0.25,
+    maxZoom: 4,
+    wheelSensitivity: 0.25,
     layout: {
       name: "cose",
       animate: false,
-      nodeRepulsion: 6000,
-      idealEdgeLength: 90,
-      padding: 24,
+      nodeDimensionsIncludeLabels: true,
+      nodeRepulsion: () => 18000,
+      idealEdgeLength: () => 125,
+      nodeOverlap: 28,
+      componentSpacing: 76,
+      gravity: 0.16,
+      padding: 44,
     },
   });
+
   cy.on("tap", "node", (evt) => {
     selected.value = evt.target.data();
+    applyFocusHighlight();
+    scheduleDeclutter();
   });
   cy.on("tap", (evt) => {
-    if (evt.target === cy) selected.value = null;
+    if (evt.target === cy) {
+      selected.value = null;
+      applyFocusHighlight();
+      scheduleDeclutter();
+    }
   });
+  cy.on("mouseover", "node", (evt) => {
+    hoveredId = evt.target.id();
+    container.value.style.cursor = "pointer";
+    applyFocusHighlight();
+    scheduleDeclutter();
+  });
+  cy.on("mouseout", "node", () => {
+    hoveredId = null;
+    if (container.value) container.value.style.cursor = "";
+    applyFocusHighlight();
+    scheduleDeclutter();
+  });
+  cy.on("zoom pan resize", () => scheduleDeclutter());
+  cy.on("layoutstop", () => {
+    applyFocusHighlight();
+    scheduleDeclutter(true);
+  });
+
+  // Fallback declutter in case synchronous cose already finished before listener
+  applyFocusHighlight();
+  scheduleDeclutter(true);
 }
 
 async function load(centerId = null) {
@@ -295,10 +480,15 @@ watch(
 watch(filter, () => renderCy());
 watch(limit, () => load(null));
 watch(resolvedTheme, () => {
-  if (cy) cy.style(cyStyle(resolvedTheme.value === "dark")).update();
+  if (cy) {
+    cy.style(cyStyle(resolvedTheme.value === "dark")).update();
+    lastFontZoom = -1;
+    scheduleDeclutter(true);
+  }
 });
 onMounted(() => load(null));
 onBeforeUnmount(() => {
+  if (declutterRaf) cancelAnimationFrame(declutterRaf);
   if (cy) cy.destroy();
 });
 </script>
