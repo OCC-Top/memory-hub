@@ -352,6 +352,118 @@ class HubStore:
             (now(), key_id),
         )
 
+    def get_key(self, key_id: int) -> dict | None:
+        row = self.db.execute(
+            """
+            SELECT id, name, prefix, scope, created, expires, revoked, used, calls,
+                   project_mode, allowed_projects, legacy_all_projects
+            FROM agents WHERE id=?
+            """,
+            (key_id,),
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["allowed_projects"] = self._decode_projects(item["allowed_projects"])
+        item["legacy_all_projects"] = bool(item["legacy_all_projects"])
+        return item
+
+    def update_key(
+        self,
+        key_id: int,
+        *,
+        name: str | None = None,
+        scope: str | None = None,
+        project_mode: str | None = None,
+        allowed_projects: list[str] | None = None,
+        extend_days: int = 0,
+        rotate: bool = False,
+    ) -> dict | None:
+        row = self.db.execute(
+            """
+            SELECT id, name, prefix, digest, scope, expires, revoked,
+                   project_mode, allowed_projects, legacy_all_projects
+            FROM agents WHERE id=?
+            """,
+            (key_id,),
+        ).fetchone()
+        if not row:
+            return None
+        if row["revoked"] is not None:
+            raise PermissionError("已撤销的令牌无法修改")
+
+        new_name = name.strip() if isinstance(name, str) and name.strip() else row["name"]
+        new_scope = scope if scope is not None else row["scope"]
+        if new_scope not in ("read", "write"):
+            raise ValueError("Invalid scope")
+
+        new_mode = project_mode if project_mode is not None else row["project_mode"]
+        if new_mode not in ("all", "scoped"):
+            raise ValueError("Invalid project_mode")
+
+        current_projects = self._decode_projects(row["allowed_projects"])
+        if new_mode == "all":
+            new_projects: list[str] = []
+        else:
+            raw_list = allowed_projects if allowed_projects is not None else current_projects
+            new_projects = list(
+                dict.fromkeys(
+                    p.strip() for p in raw_list if isinstance(p, str) and p.strip()
+                )
+            )
+            if not new_projects:
+                raise ValueError("Scoped key requires at least one allowed project")
+
+        new_expires = int(row["expires"])
+        if extend_days > 0:
+            new_expires = max(new_expires, now()) + int(extend_days) * 86400
+
+        new_legacy = int(row["legacy_all_projects"])
+        if project_mode is not None or allowed_projects is not None or rotate:
+            new_legacy = 0
+
+        new_prefix = row["prefix"]
+        new_digest = row["digest"]
+        new_token: str | None = None
+        if rotate:
+            new_token = "mh_" + secrets.token_urlsafe(32)
+            new_prefix = new_token[:10]
+            new_digest = digest(new_token)
+
+        self.db.execute(
+            """
+            UPDATE agents
+            SET name=?, prefix=?, digest=?, scope=?, expires=?,
+                project_mode=?, allowed_projects=?, legacy_all_projects=?
+            WHERE id=?
+            """,
+            (
+                new_name,
+                new_prefix,
+                new_digest,
+                new_scope,
+                new_expires,
+                new_mode,
+                json.dumps(new_projects, ensure_ascii=False),
+                new_legacy,
+                key_id,
+            ),
+        )
+        return {"key": self.get_key(key_id), "token": new_token}
+
+    def purge_revoked_key(self, key_id: int) -> str:
+        row = self.db.execute(
+            "SELECT id, revoked FROM agents WHERE id=?", (key_id,)
+        ).fetchone()
+        if not row:
+            return "not_found"
+        if row["revoked"] is None:
+            return "not_revoked"
+        self.db.execute(
+            "DELETE FROM agents WHERE id=? AND revoked IS NOT NULL", (key_id,)
+        )
+        return "deleted"
+
     def record_call(self, key_id: int) -> None:
         self.db.execute(
             "UPDATE agents SET calls=calls+1, used=? WHERE id=?",

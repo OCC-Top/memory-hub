@@ -86,6 +86,17 @@ const rows = ref([]),
   projectMode = ref("scoped"),
   selectedProjects = ref([]),
   chosen = ref(null),
+  editKeyForm = ref({
+    id: null,
+    name: "",
+    scope: "read",
+    project_mode: "scoped",
+    allowed_projects: [],
+    extend_days: 0,
+    rotate: false,
+    expires: 0,
+    legacy: false,
+  }),
   graphVersion = ref(0),
   linkState = ref({ open: false, source: null, target: null }),
   pwForm = ref({ current: "", next: "", confirm: "" }),
@@ -145,6 +156,10 @@ const modalTitle = computed(
       project: t("modal.newProject"),
       secret: t("modal.saveToken"),
       password: t("modal.changePassword"),
+      editKey: editKeyForm.value.legacy
+        ? t("modal.upgradeLegacy")
+        : t("modal.editToken"),
+      purgeKey: t("modal.purgeToken"),
     })[modal.value],
 );
 const outcomeClass = (o) => (o === "ok" ? "" : o === "denied" ? "bad" : "warn");
@@ -447,6 +462,72 @@ function revoke() {
     keys.value = await api("keys");
   });
 }
+function openEditKey(k) {
+  const currentProj = data.value.projects.find((p) => p.name === project.value);
+  const initialMode = k.legacy_all_projects ? "scoped" : k.project_mode;
+  const initialProjects =
+    k.allowed_projects && k.allowed_projects.length
+      ? [...k.allowed_projects]
+      : initialMode === "scoped" && currentProj?.external_id
+        ? [currentProj.external_id]
+        : [];
+  editKeyForm.value = {
+    id: k.id,
+    name: k.name,
+    scope: k.scope,
+    project_mode: initialMode,
+    allowed_projects: initialProjects,
+    extend_days: 0,
+    rotate: false,
+    expires: k.expires,
+    legacy: Boolean(k.legacy_all_projects),
+  };
+  error.value = "";
+  modal.value = "editKey";
+}
+function saveKeyChanges() {
+  run(async () => {
+    const f = editKeyForm.value;
+    if (f.project_mode === "scoped" && !f.allowed_projects.length) {
+      throw Error(t("error.scopedRequired"));
+    }
+    const res = await api(
+      "keys/" + f.id,
+      {
+        name: f.name.trim(),
+        scope: f.scope,
+        project_mode: f.project_mode,
+        allowed_projects:
+          f.project_mode === "scoped" ? f.allowed_projects : [],
+        extend_days: Number(f.extend_days) || 0,
+        rotate: Boolean(f.rotate),
+      },
+      "PATCH",
+    );
+    keys.value = await api("keys");
+    if (res.token) {
+      secret.value = res.token;
+      modal.value = "secret";
+    } else {
+      close();
+      notify(t("toast.tokenUpdated"));
+    }
+  });
+}
+function purgeKey() {
+  run(async () => {
+    await api("keys/" + chosen.value.id + "?permanent=true", null, "DELETE");
+    close();
+    notify(t("toast.tokenPurged"));
+    keys.value = await api("keys");
+  });
+}
+const previewNewExpiry = computed(() => {
+  const f = editKeyForm.value;
+  if (!f.expires || !f.extend_days || Number(f.extend_days) <= 0) return "";
+  const base = Math.max(Number(f.expires), Math.floor(Date.now() / 1000));
+  return time(base + Number(f.extend_days) * 86400);
+});
 function pruneAudit() {
   run(async () => {
     const res = await api("audit/prune", {
@@ -902,16 +983,42 @@ function onModalKey(e) {
                     </td>
                     <td>{{ time(k.expires) }}</td>
                     <td>
-                      <button
-                        class="secondary danger sm"
-                        v-if="active(k)"
-                        @click="
-                          chosen = k;
-                          modal = 'revoke';
-                        "
-                      >
-                        {{ t("tokens.revoke") }}
-                      </button>
+                      <div class="row key-actions">
+                        <button
+                          v-if="!k.revoked"
+                          class="secondary sm"
+                          type="button"
+                          @click="openEditKey(k)"
+                        >
+                          {{
+                            k.legacy_all_projects
+                              ? t("tokens.upgrade")
+                              : t("tokens.manage")
+                          }}
+                        </button>
+                        <button
+                          class="secondary danger sm"
+                          v-if="active(k)"
+                          type="button"
+                          @click="
+                            chosen = k;
+                            modal = 'revoke';
+                          "
+                        >
+                          {{ t("tokens.revoke") }}
+                        </button>
+                        <button
+                          class="secondary danger sm"
+                          v-if="k.revoked"
+                          type="button"
+                          @click="
+                            chosen = k;
+                            modal = 'purgeKey';
+                          "
+                        >
+                          {{ t("tokens.purge") }}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 </tbody>
@@ -1181,6 +1288,104 @@ function onModalKey(e) {
             </button>
           </div>
         </form>
+        <form v-else-if="modal === 'editKey'" @submit.prevent="saveKeyChanges">
+          <p v-if="editKeyForm.legacy" class="dialog-note">
+            {{ t("modal.legacyUpgradeHint") }}
+          </p>
+          <label
+            >{{ t("modal.agentName")
+            }}<input required v-model="editKeyForm.name" maxlength="64"
+          /></label>
+          <label
+            >{{ t("modal.scope")
+            }}<select v-model="editKeyForm.scope">
+              <option value="read">{{ t("tokens.read") }}</option>
+              <option value="write">{{ t("tokens.write") }}</option>
+            </select></label
+          >
+          <label
+            >{{ t("modal.projectScope")
+            }}<select v-model="editKeyForm.project_mode">
+              <option value="scoped">{{ t("modal.scoped") }}</option>
+              <option value="all">{{ t("tokens.allProjects") }}</option>
+            </select></label
+          >
+          <fieldset
+            v-if="editKeyForm.project_mode === 'scoped'"
+            class="check-list"
+          >
+            <legend>{{ t("modal.pickProjects") }}</legend>
+            <label class="check-item" v-for="p in data.projects" :key="p.name">
+              <input
+                type="checkbox"
+                :value="p.external_id"
+                v-model="editKeyForm.allowed_projects"
+              />
+              <span>{{ p.name }}</span>
+            </label>
+          </fieldset>
+          <label
+            >{{ t("modal.extendDays")
+            }}<input
+              type="number"
+              min="0"
+              max="365"
+              v-model.number="editKeyForm.extend_days"
+          /></label>
+          <div class="row extend-presets">
+            <button
+              v-for="d in [30, 90, 180]"
+              :key="d"
+              type="button"
+              class="preset-btn"
+              :class="{ on: editKeyForm.extend_days === d }"
+              @click="editKeyForm.extend_days = d"
+            >
+              +{{ d }}d
+            </button>
+          </div>
+          <p class="sim-hint">
+            {{ t("modal.currentExpiry", { time: time(editKeyForm.expires) }) }}
+            <template v-if="previewNewExpiry">
+              · {{ t("modal.newExpiry", { time: previewNewExpiry }) }}
+            </template>
+          </p>
+          <label class="check-item link-bi">
+            <input type="checkbox" v-model="editKeyForm.rotate" />
+            <span>{{ t("modal.rotateSecret") }}</span>
+          </label>
+          <div class="dialog-actions">
+            <button
+              class="secondary"
+              type="button"
+              :disabled="busy"
+              @click="close"
+            >
+              {{ t("app.close") }}
+            </button>
+            <button class="primary" :disabled="busy">
+              <Check />{{ t("modal.saveTokenChanges") }}
+            </button>
+          </div>
+        </form>
+        <template v-else-if="modal === 'purgeKey'">
+          <p class="dialog-note">
+            {{ t("modal.confirmPurge", { name: chosen.name }) }}
+          </p>
+          <div class="dialog-actions">
+            <button
+              class="secondary"
+              type="button"
+              :disabled="busy"
+              @click="close"
+            >
+              {{ t("app.close") }}
+            </button>
+            <button class="critical" :disabled="busy" @click="purgeKey">
+              {{ t("modal.doPurge") }}
+            </button>
+          </div>
+        </template>
         <template v-else>
           <p class="dialog-note">
             {{

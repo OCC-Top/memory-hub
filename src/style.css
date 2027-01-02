@@ -1380,6 +1380,16 @@ label.inline {
   color: var(--ink-2);
 }
 
+.extend-presets {
+  margin-top: 8px;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.key-actions {
+  gap: 6px;
+}
+
 .retention {
   width: 82px;
   padding: 7px 10px;

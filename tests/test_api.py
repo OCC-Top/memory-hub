@@ -617,3 +617,75 @@ def test_mcp_discovery_empty_resources_and_init_filtering(hub_client, monkeypatc
     filtered_sse = app_mod.filter_initialize(sse_body, "text/event-stream").decode()
     data_line = [l for l in filtered_sse.splitlines() if l.startswith("data:")][0]
     assert json.loads(data_line[5:])["result"]["capabilities"] == {"tools": {}}
+
+
+def test_key_extend_upgrade_permissions_rotate_and_purge(hub_client):
+    client, app_mod, _, _ = hub_client
+
+    # Create a legacy V1.0 all-projects read token directly in SQLite
+    issued = app_mod.store.issue_key("legacy-nick", "read", 10, project_mode="all")
+    key_id = issued["id"]
+    old_token = issued["token"]
+    app_mod.store.db.execute(
+        "UPDATE agents SET legacy_all_projects=1 WHERE id=?", (key_id,)
+    )
+    old_exp = app_mod.store.get_key(key_id)["expires"]
+
+    # Record an audit log entry tied to this token (must survive permanent deletion)
+    app_mod.store.log_audit(key_id, "bm_read", "alpha", "ok", None, 12)
+
+    # Active token cannot be permanently deleted (409)
+    assert client.delete(f"/api/keys/{key_id}?permanent=true").status_code == 409
+
+    # Upgrade legacy token + adjust permissions + extend expiry + rotate secret
+    upd = client.patch(
+        f"/api/keys/{key_id}",
+        json={
+            "name": "renamed-nick",
+            "scope": "write",
+            "project_mode": "scoped",
+            "allowed_projects": ["ext-alpha"],
+            "extend_days": 30,
+            "rotate": True,
+        },
+    )
+    assert upd.status_code == 200
+    body = upd.json()
+    new_token = body["token"]
+    assert new_token != old_token
+    updated_key = body["key"]
+    assert updated_key["name"] == "renamed-nick"
+    assert updated_key["scope"] == "write"
+    assert updated_key["project_mode"] == "scoped"
+    assert updated_key["allowed_projects"] == ["ext-alpha"]
+    assert updated_key["legacy_all_projects"] is False
+    assert updated_key["expires"] >= old_exp + 30 * 86400 - 5
+
+    # Old token immediately stops working; new token works
+    assert (
+        client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {old_token}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {new_token}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "server/discover"},
+        ).status_code
+        == 200
+    )
+
+    # Revoke token -> PATCH is now rejected (409)
+    assert client.delete(f"/api/keys/{key_id}").status_code == 200
+    assert (
+        client.patch(f"/api/keys/{key_id}", json={"extend_days": 10}).status_code == 409
+    )
+
+    # Permanently delete revoked token -> removed from /api/keys, audit history preserved
+    assert client.delete(f"/api/keys/{key_id}?permanent=true").status_code == 200
+    assert all(k["id"] != key_id for k in client.get("/api/keys").json())
+    assert len(client.get(f"/api/audit?agent_id={key_id}").json()["rows"]) >= 1

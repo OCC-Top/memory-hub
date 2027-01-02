@@ -498,9 +498,81 @@ async def issue(item: Key):
     return {"token": issued["token"], "id": issued["id"]}
 
 
+def _clear_key_bindings(key_id: int) -> None:
+    for sid, (bound_id, _) in list(bindings.items()):
+        if bound_id == key_id:
+            bindings.pop(sid, None)
+
+
+class KeyUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    scope: Literal["read", "write"] | None = None
+    project_mode: Literal["all", "scoped"] | None = None
+    allowed_projects: list[str] | None = None
+    extend_days: int = Field(default=0, ge=0, le=365)
+    rotate: bool = False
+
+
+@app.patch("/api/keys/{key}")
+async def update_key(key: int, item: KeyUpdate):
+    resolved_projects: list[str] | None = None
+    if item.project_mode == "scoped" or (
+        item.project_mode is None and item.allowed_projects is not None
+    ):
+        projs = await active_projects(app.state.pool)
+        by_ext = {p["external_id"]: p["external_id"] for p in projs}
+        by_name = {p["name"]: p["external_id"] for p in projs}
+        raw_list = item.allowed_projects or []
+        resolved_projects = []
+        for ref in raw_list:
+            ext = by_ext.get(ref) or by_name.get(ref)
+            if not ext:
+                raise HTTPException(400, "所选项目不存在")
+            if ext not in resolved_projects:
+                resolved_projects.append(ext)
+        if not resolved_projects:
+            raise HTTPException(400, "限定项目模式下请至少选择一个项目")
+    try:
+        res = store.update_key(
+            key,
+            name=item.name,
+            scope=item.scope,
+            project_mode=item.project_mode,
+            allowed_projects=resolved_projects,
+            extend_days=item.extend_days,
+            rotate=item.rotate,
+        )
+    except PermissionError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if res is None:
+        raise HTTPException(404, "令牌不存在")
+    if (
+        item.rotate
+        or item.scope is not None
+        or item.project_mode is not None
+        or item.allowed_projects is not None
+    ):
+        _clear_key_bindings(key)
+    payload: dict = {"ok": True, "key": res["key"]}
+    if res["token"]:
+        payload["token"] = res["token"]
+    return payload
+
+
 @app.delete("/api/keys/{key}")
-async def revoke(key: int):
+async def revoke(key: int, permanent: bool = False):
+    if permanent:
+        status = store.purge_revoked_key(key)
+        if status == "not_found":
+            raise HTTPException(404, "令牌不存在")
+        if status == "not_revoked":
+            raise HTTPException(409, "只能彻底删除已撤销的令牌")
+        _clear_key_bindings(key)
+        return {"ok": True, "deleted": True}
     store.revoke_key(key)
+    _clear_key_bindings(key)
     return {"ok": True}
 
 
