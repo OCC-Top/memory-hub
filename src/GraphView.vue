@@ -1,19 +1,29 @@
 <script setup>
-import { ref, watch, onMounted, onBeforeUnmount } from "vue";
+import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import cytoscape from "cytoscape";
-import { RefreshCw, ExternalLink, GitBranch, AlertTriangle } from "@lucide/vue";
+import {
+  RefreshCw,
+  ExternalLink,
+  GitBranch,
+  AlertTriangle,
+  Link2,
+  Trash2,
+  X,
+} from "@lucide/vue";
 import { useI18n } from "./i18n/index.js";
 import { useTheme } from "./composables/theme.js";
 
 const props = defineProps({
   project: { type: String, required: true },
   api: { type: Function, required: true },
+  refreshToken: { type: Number, default: 0 },
 });
-const emit = defineEmits(["open-note"]);
+const emit = defineEmits(["open-note", "link-notes", "unlink-edge"]);
 
 const { t } = useI18n();
 const { resolvedTheme } = useTheme();
 
+const stageWrap = ref(null);
 const container = ref(null);
 const loading = ref(false);
 const err = ref("");
@@ -23,7 +33,15 @@ const stats = ref(null);
 const selected = ref(null);
 const loadedCount = ref(0);
 
+// Interactive linking state
+const connectMode = ref(false);
+const pickingSource = ref(null); // node data when started via right-click "Connect from here"
+const dragState = ref(null); // { source, x1, y1, x2, y2, hoverTarget }
+const ctxMenu = ref(null); // { kind: 'node'|'edge', x, y, data }
+
 const filterKeys = ["all", "bidirectional", "isolated", "broken"];
+
+const isLinkingActive = computed(() => connectMode.value || Boolean(pickingSource.value));
 
 let cy = null;
 let loadedNodes = new Map();
@@ -31,6 +49,8 @@ let loadedEdges = new Map();
 let hoveredId = null;
 let declutterRaf = 0;
 let lastFontZoom = -1;
+let activeDragNode = null;
+let shiftGrabbedNode = null;
 
 function cyStyle(isDark, fontSize = 10.5, maxW = 100) {
   const palette = isDark
@@ -100,7 +120,8 @@ function cyStyle(isDark, fontSize = 10.5, maxW = 100) {
         "underlay-padding": 5,
         "underlay-opacity": palette.dotGlowOpacity,
         "underlay-shape": "ellipse",
-        "transition-property": "opacity, text-opacity, underlay-padding, underlay-opacity",
+        "transition-property":
+          "opacity, text-opacity, underlay-padding, underlay-opacity",
         "transition-duration": 140,
       },
     },
@@ -336,6 +357,158 @@ function scheduleDeclutter(forceFont = false) {
   declutterRaf = requestAnimationFrame(() => updateAdaptiveLabels(forceFont));
 }
 
+function closeContextMenu() {
+  ctxMenu.value = null;
+}
+
+function cancelLinking() {
+  pickingSource.value = null;
+  dragState.value = null;
+  activeDragNode = null;
+  if (shiftGrabbedNode) {
+    shiftGrabbedNode.grabify();
+    shiftGrabbedNode = null;
+  }
+  connectMode.value = false;
+  if (cy) cy.autoungrabify(false);
+}
+
+function toggleConnectMode() {
+  closeContextMenu();
+  pickingSource.value = null;
+  dragState.value = null;
+  activeDragNode = null;
+  connectMode.value = !connectMode.value;
+  if (cy) cy.autoungrabify(connectMode.value);
+}
+
+function startPickingFrom(nodeData) {
+  closeContextMenu();
+  if (!cy || !nodeData?.file_path) return;
+  const srcNode = cy.getElementById(nodeData.id);
+  if (!srcNode || !srcNode.length) return;
+  const pos = srcNode.renderedPosition();
+  pickingSource.value = nodeData;
+  dragState.value = {
+    source: nodeData,
+    x1: pos.x,
+    y1: pos.y,
+    x2: pos.x,
+    y2: pos.y,
+    hoverTarget: null,
+  };
+}
+
+function findTargetNodeAt(clientX, clientY, sourceId) {
+  if (!cy || !container.value) return null;
+  const rect = container.value.getBoundingClientRect();
+  const px = clientX - rect.left;
+  const py = clientY - rect.top;
+  let best = null;
+  let bestDist = 26;
+  for (const node of cy.nodes().toArray()) {
+    const d = node.data();
+    if (!d.file_path || d.id === sourceId) continue;
+    const p = node.renderedPosition();
+    const dist = Math.hypot(p.x - px, p.y - py);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = { data: d, x: p.x, y: p.y };
+    }
+  }
+  return best;
+}
+
+function onPointerMove(e) {
+  if (!dragState.value || !container.value || !cy) return;
+  const rect = container.value.getBoundingClientRect();
+  const srcEl = cy.getElementById(dragState.value.source.id);
+  const srcPos = srcEl && srcEl.length ? srcEl.renderedPosition() : null;
+  const px = e.clientX - rect.left;
+  const py = e.clientY - rect.top;
+  const hit = findTargetNodeAt(e.clientX, e.clientY, dragState.value.source.id);
+  dragState.value = {
+    ...dragState.value,
+    x1: srcPos ? srcPos.x : dragState.value.x1,
+    y1: srcPos ? srcPos.y : dragState.value.y1,
+    x2: hit ? hit.x : px,
+    y2: hit ? hit.y : py,
+    hoverTarget: hit ? hit.data : null,
+  };
+}
+
+function onPointerUp(e) {
+  if (!activeDragNode) return;
+  const srcData = activeDragNode;
+  activeDragNode = null;
+  if (shiftGrabbedNode) {
+    shiftGrabbedNode.grabify();
+    shiftGrabbedNode = null;
+  }
+  const hit = findTargetNodeAt(e.clientX, e.clientY, srcData.id);
+  dragState.value = null;
+  if (hit) {
+    emit("link-notes", { source: srcData, target: hit.data });
+  }
+}
+
+function onGlobalKeyDown(e) {
+  if (e.key === "Escape") {
+    closeContextMenu();
+    if (pickingSource.value || dragState.value || connectMode.value) {
+      cancelLinking();
+    }
+  }
+}
+
+function onGlobalClick() {
+  if (ctxMenu.value) closeContextMenu();
+}
+
+function openNodeCtxMenu(nodeData, renderedPos) {
+  if (!stageWrap.value || !nodeData?.file_path) return;
+  const rect = stageWrap.value.getBoundingClientRect();
+  const menuW = 190;
+  const menuH = 165;
+  const x = Math.max(8, Math.min(renderedPos.x + 8, rect.width - menuW - 8));
+  const y = Math.max(8, Math.min(renderedPos.y + 8, rect.height - menuH - 8));
+  ctxMenu.value = { kind: "node", x, y, data: nodeData };
+}
+
+function openEdgeCtxMenu(edgeEl, renderedPos) {
+  if (!stageWrap.value) return;
+  const d = edgeEl.data();
+  if (d.broken) return;
+  const srcData = edgeEl.source().data();
+  const dstData = edgeEl.target().data();
+  if (!srcData?.file_path || !dstData?.file_path) return;
+  const rect = stageWrap.value.getBoundingClientRect();
+  const menuW = 180;
+  const menuH = 54;
+  const x = Math.max(8, Math.min(renderedPos.x + 8, rect.width - menuW - 8));
+  const y = Math.max(8, Math.min(renderedPos.y + 8, rect.height - menuH - 8));
+  ctxMenu.value = {
+    kind: "edge",
+    x,
+    y,
+    data: {
+      sourcePath: srcData.file_path,
+      sourceLabel: srcData.label,
+      targetPath: dstData.file_path,
+      targetLabel: dstData.label,
+      relationType: d.relation_type || "links_to",
+      bidirectional: Boolean(d.bidirectional),
+    },
+  };
+}
+
+function triggerRemoveEdge() {
+  if (!ctxMenu.value || ctxMenu.value.kind !== "edge") return;
+  const info = ctxMenu.value.data;
+  closeContextMenu();
+  emit("unlink-edge", info);
+}
+
 function buildElements() {
   const nodes = Array.from(loadedNodes.values());
   const edges = Array.from(loadedEdges.values());
@@ -385,6 +558,7 @@ function renderCy() {
   }
   hoveredId = null;
   lastFontZoom = -1;
+  closeContextMenu();
 
   cy = cytoscape({
     container: container.value,
@@ -393,6 +567,7 @@ function renderCy() {
     minZoom: 0.25,
     maxZoom: 4,
     wheelSensitivity: 0.25,
+    autoungrabify: connectMode.value,
     layout: {
       name: "cose",
       animate: false,
@@ -406,37 +581,114 @@ function renderCy() {
     },
   });
 
+  cy.on("mousedown touchstart", "node", (evt) => {
+    const node = evt.target;
+    const d = node.data();
+    const orig = evt.originalEvent;
+    if (!d.file_path) return;
+    if (orig && orig.button === 2) return;
+
+    const shouldDragConnect =
+      connectMode.value || Boolean(orig && orig.shiftKey);
+    if (!shouldDragConnect || pickingSource.value) return;
+
+    if (!connectMode.value && orig?.shiftKey) {
+      node.ungrabify();
+      shiftGrabbedNode = node;
+    }
+    const pos = node.renderedPosition();
+    activeDragNode = d;
+    dragState.value = {
+      source: d,
+      x1: pos.x,
+      y1: pos.y,
+      x2: pos.x,
+      y2: pos.y,
+      hoverTarget: null,
+    };
+  });
+
   cy.on("tap", "node", (evt) => {
-    selected.value = evt.target.data();
+    closeContextMenu();
+    const d = evt.target.data();
+    if (pickingSource.value) {
+      const src = pickingSource.value;
+      pickingSource.value = null;
+      dragState.value = null;
+      if (d.file_path && d.id !== src.id) {
+        emit("link-notes", { source: src, target: d });
+      }
+      return;
+    }
+    selected.value = d;
     applyFocusHighlight();
     scheduleDeclutter();
   });
+
   cy.on("tap", (evt) => {
+    closeContextMenu();
     if (evt.target === cy) {
+      if (pickingSource.value) {
+        pickingSource.value = null;
+        dragState.value = null;
+        return;
+      }
       selected.value = null;
       applyFocusHighlight();
       scheduleDeclutter();
     }
   });
+
+  cy.on("cxttap", "node", (evt) => {
+    evt.originalEvent?.preventDefault?.();
+    const d = evt.target.data();
+    selected.value = d;
+    applyFocusHighlight();
+    scheduleDeclutter();
+    openNodeCtxMenu(d, evt.renderedPosition);
+  });
+
+  cy.on("cxttap", "edge", (evt) => {
+    evt.originalEvent?.preventDefault?.();
+    openEdgeCtxMenu(evt.target, evt.renderedPosition);
+  });
+
+  cy.on("cxttap", (evt) => {
+    if (evt.target === cy) {
+      evt.originalEvent?.preventDefault?.();
+      closeContextMenu();
+    }
+  });
+
   cy.on("mouseover", "node", (evt) => {
     hoveredId = evt.target.id();
-    container.value.style.cursor = "pointer";
+    if (container.value) {
+      container.value.style.cursor = isLinkingActive.value
+        ? "crosshair"
+        : "pointer";
+    }
     applyFocusHighlight();
     scheduleDeclutter();
   });
+
   cy.on("mouseout", "node", () => {
     hoveredId = null;
-    if (container.value) container.value.style.cursor = "";
+    if (container.value) {
+      container.value.style.cursor = isLinkingActive.value ? "crosshair" : "";
+    }
     applyFocusHighlight();
     scheduleDeclutter();
   });
-  cy.on("zoom pan resize", () => scheduleDeclutter());
+
+  cy.on("zoom pan resize", () => {
+    closeContextMenu();
+    scheduleDeclutter();
+  });
   cy.on("layoutstop", () => {
     applyFocusHighlight();
     scheduleDeclutter(true);
   });
 
-  // Fallback declutter in case synchronous cose already finished before listener
   applyFocusHighlight();
   scheduleDeclutter(true);
 }
@@ -475,6 +727,13 @@ async function load(centerId = null) {
 
 watch(
   () => props.project,
+  () => {
+    cancelLinking();
+    load(null);
+  },
+);
+watch(
+  () => props.refreshToken,
   () => load(null),
 );
 watch(filter, () => renderCy());
@@ -486,8 +745,19 @@ watch(resolvedTheme, () => {
     scheduleDeclutter(true);
   }
 });
-onMounted(() => load(null));
+
+onMounted(() => {
+  load(null);
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("keydown", onGlobalKeyDown);
+  window.addEventListener("click", onGlobalClick);
+});
 onBeforeUnmount(() => {
+  window.removeEventListener("pointermove", onPointerMove);
+  window.removeEventListener("pointerup", onPointerUp);
+  window.removeEventListener("keydown", onGlobalKeyDown);
+  window.removeEventListener("click", onGlobalClick);
   if (declutterRaf) cancelAnimationFrame(declutterRaf);
   if (cy) cy.destroy();
 });
@@ -509,6 +779,14 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <div class="spacer"></div>
+      <button
+        type="button"
+        :class="connectMode ? 'primary' : 'secondary'"
+        :aria-pressed="connectMode"
+        @click="toggleConnectMode"
+      >
+        <Link2 />{{ t("graph.connectMode") }}
+      </button>
       <label class="inline-label">
         {{ t("graph.limit") }}
         <select
@@ -524,6 +802,19 @@ onBeforeUnmount(() => {
       </label>
       <button class="secondary" type="button" @click="load(null)" :disabled="loading">
         <RefreshCw :class="{ spin: loading }" />{{ t("graph.reset") }}
+      </button>
+    </div>
+
+    <div v-if="isLinkingActive" class="row connect-banner">
+      <Link2 />
+      <span>{{
+        pickingSource
+          ? t("graph.pickingHint", { name: pickingSource.label })
+          : t("graph.connectHint")
+      }}</span>
+      <div class="spacer"></div>
+      <button class="secondary sm" type="button" @click="cancelLinking">
+        <X />{{ t("graph.cancelConnect") }}
       </button>
     </div>
 
@@ -543,7 +834,96 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="card graph-stage">
-      <div ref="container" class="cy-canvas"></div>
+      <div
+        ref="stageWrap"
+        class="graph-canvas-wrap"
+        :class="{ connecting: isLinkingActive }"
+        @contextmenu.prevent
+      >
+        <div ref="container" class="cy-canvas"></div>
+        <svg v-if="dragState" class="connect-overlay" aria-hidden="true">
+          <line
+            class="connect-line"
+            :x1="dragState.x1"
+            :y1="dragState.y1"
+            :x2="dragState.x2"
+            :y2="dragState.y2"
+          />
+          <circle
+            class="connect-dot"
+            :cx="dragState.x1"
+            :cy="dragState.y1"
+            r="5"
+          />
+          <circle
+            v-if="dragState.hoverTarget"
+            class="connect-target-ring"
+            :cx="dragState.x2"
+            :cy="dragState.y2"
+            r="11"
+          />
+        </svg>
+
+        <div
+          v-if="ctxMenu"
+          class="ctx-menu card"
+          :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
+          role="menu"
+          @click.stop
+        >
+          <template v-if="ctxMenu.kind === 'node'">
+            <button
+              type="button"
+              role="menuitem"
+              @click="
+                emit('open-note', ctxMenu.data.file_path);
+                closeContextMenu();
+              "
+            >
+              <ExternalLink />{{ t("graph.open") }}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              @click="startPickingFrom(ctxMenu.data)"
+            >
+              <Link2 />{{ t("graph.startConnect") }}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              @click="
+                emit('link-notes', { source: ctxMenu.data, target: null });
+                closeContextMenu();
+              "
+            >
+              <Link2 />{{ t("graph.manageLinks") }}
+            </button>
+            <button
+              v-if="ctxMenu.data.entity_id != null"
+              type="button"
+              role="menuitem"
+              @click="
+                load(ctxMenu.data.entity_id);
+                closeContextMenu();
+              "
+            >
+              <GitBranch />{{ t("graph.expand") }}
+            </button>
+          </template>
+          <template v-else-if="ctxMenu.kind === 'edge'">
+            <button
+              type="button"
+              role="menuitem"
+              class="danger"
+              @click="triggerRemoveEdge"
+            >
+              <Trash2 />{{ t("graph.removeEdge") }}
+            </button>
+          </template>
+        </div>
+      </div>
+
       <div v-if="selected" class="row graph-detail">
         <div class="graph-detail-info">
           <strong>{{ selected.label }}</strong>
@@ -553,6 +933,15 @@ onBeforeUnmount(() => {
           <p v-else>{{ t("graph.brokenTarget") }}</p>
         </div>
         <div class="spacer"></div>
+        <button
+          v-if="selected.file_path"
+          class="secondary"
+          type="button"
+          @click="emit('link-notes', { source: selected, target: null })"
+          :disabled="loading"
+        >
+          <Link2 />{{ t("graph.link") }}
+        </button>
         <button
           v-if="selected.entity_id != null"
           class="secondary"

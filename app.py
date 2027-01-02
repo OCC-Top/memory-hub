@@ -35,6 +35,7 @@ from hub.authz import (
 )
 from hub.backup import read_backup_status
 from hub.graph import GraphPermissionError, fetch_project_graph
+from hub.relations import add_relation_line, parse_relations, remove_relation_line
 from hub.store import HubStore, now
 
 os.umask(0o077)
@@ -476,6 +477,142 @@ async def graph(project: str, center: int | None = None, limit: int = 60):
         )
     except GraphPermissionError as exc:
         raise HTTPException(503, str(exc)) from None
+
+
+@app.get("/api/project-notes")
+async def project_notes(project: str):
+    rows = await app.state.pool.fetch(
+        """SELECT e.id, e.file_path, e.title, e.permalink
+        FROM entity e JOIN project p ON e.project_id=p.id
+        WHERE p.name=$1 AND p.is_active AND lower(e.file_path) LIKE '%.md'
+        ORDER BY e.updated_at DESC, e.id DESC LIMIT 500""",
+        project,
+    )
+    return {"rows": [dict(x) for x in rows]}
+
+
+def _valid_md_path(path: str) -> bool:
+    return (
+        path.lower().endswith(".md")
+        and not any(a in ("", ".", "..") for a in path.split("/"))
+        and not any(x in path for x in ("\\", ":", "\0"))
+    )
+
+
+@app.get("/api/relations")
+async def list_relations(project: str, path: str):
+    if not _valid_md_path(path):
+        raise HTTPException(400, "需要项目内的 Markdown 相对路径")
+    note = await bm("read", project=project, identifier=path, include_frontmatter=True)
+    return {
+        "file_path": note.get("file_path") or path,
+        "title": note.get("title") or path,
+        "checksum": note.get("checksum"),
+        "relations": parse_relations(note.get("content") or ""),
+    }
+
+
+class RelationCreate(BaseModel):
+    project: str
+    source_path: str = Field(min_length=1, max_length=512)
+    target_path: str = Field(min_length=1, max_length=512)
+    relation_type: str = Field(default="links_to", pattern=r"^[a-z][a-z0-9_]{0,39}$")
+    context: str | None = Field(default=None, max_length=120)
+    bidirectional: bool = False
+
+
+@app.post("/api/relations")
+async def create_relation(item: RelationCreate):
+    if not _valid_md_path(item.source_path) or not _valid_md_path(item.target_path):
+        raise HTTPException(400, "需要项目内的 Markdown 相对路径")
+    if item.source_path == item.target_path:
+        raise HTTPException(400, "不能将笔记关联到自身")
+
+    src = await bm(
+        "read", project=item.project, identifier=item.source_path, include_frontmatter=True
+    )
+    dst = await bm(
+        "read", project=item.project, identifier=item.target_path, include_frontmatter=True
+    )
+    src_title = (src.get("title") or item.source_path).strip()
+    dst_title = (dst.get("title") or item.target_path).strip()
+
+    try:
+        new_src, src_added = add_relation_line(
+            src.get("content") or "", item.relation_type, dst_title, item.context
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+    dst_added = False
+    new_dst = dst.get("content") or ""
+    if item.bidirectional:
+        try:
+            new_dst, dst_added = add_relation_line(
+                new_dst, item.relation_type, src_title, item.context
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    if not src_added and not dst_added:
+        raise HTTPException(409, "该关联已存在")
+
+    if src_added:
+        await bm(
+            "write",
+            project=item.project,
+            identifier=item.source_path,
+            content=new_src,
+            expected_checksum=src.get("checksum"),
+        )
+    if dst_added:
+        await bm(
+            "write",
+            project=item.project,
+            identifier=item.target_path,
+            content=new_dst,
+            expected_checksum=dst.get("checksum"),
+        )
+    return {
+        "ok": True,
+        "source_added": src_added,
+        "target_added": dst_added,
+        "relation_type": item.relation_type,
+        "source_title": src_title,
+        "target_title": dst_title,
+    }
+
+
+class RelationDelete(BaseModel):
+    project: str
+    source_path: str = Field(min_length=1, max_length=512)
+    relation_type: str = Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")
+    target: str = Field(min_length=1, max_length=256)
+    checksum: str | None = None
+
+
+@app.post("/api/relations/delete")
+async def delete_relation(item: RelationDelete):
+    if not _valid_md_path(item.source_path):
+        raise HTTPException(400, "需要项目内的 Markdown 相对路径")
+    src = await bm(
+        "read", project=item.project, identifier=item.source_path, include_frontmatter=True
+    )
+    if item.checksum and src.get("checksum") and item.checksum != src.get("checksum"):
+        raise HTTPException(409, "笔记已被其他客户端更新，请重新读取后再操作")
+    new_src, removed = remove_relation_line(
+        src.get("content") or "", item.relation_type, item.target
+    )
+    if not removed:
+        raise HTTPException(404, "未找到对应的手动关联")
+    await bm(
+        "write",
+        project=item.project,
+        identifier=item.source_path,
+        content=new_src,
+        expected_checksum=src.get("checksum"),
+    )
+    return {"ok": True}
 
 
 @app.get("/api/backup")

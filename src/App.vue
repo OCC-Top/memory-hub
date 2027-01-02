@@ -32,11 +32,13 @@ import {
   HardDrive,
   AlertTriangle,
   Inbox,
+  Link2,
 } from "@lucide/vue";
 import MarkdownIt from "markdown-it";
 import DOMPurify from "dompurify";
 import LoginView from "./components/LoginView.vue";
 import PrefSwitcher from "./components/PrefSwitcher.vue";
+import LinkModal from "./components/LinkModal.vue";
 import { useI18n } from "./i18n/index.js";
 const GraphView = defineAsyncComponent(() => import("./GraphView.vue"));
 
@@ -79,7 +81,9 @@ const rows = ref([]),
   days = ref(30),
   projectMode = ref("scoped"),
   selectedProjects = ref([]),
-  chosen = ref(null);
+  chosen = ref(null),
+  graphVersion = ref(0),
+  linkState = ref({ open: false, source: null, target: null });
 
 const render = (s) =>
   DOMPurify.sanitize(
@@ -258,6 +262,54 @@ function open(r) {
 }
 function openByPath(filePath) {
   open({ file_path: filePath });
+}
+function openLinkModal(source, target = null) {
+  if (!source?.file_path) return;
+  linkState.value = { open: true, source, target };
+}
+function closeLinkModal() {
+  linkState.value = { open: false, source: null, target: null };
+}
+async function onLinkChanged({ action }) {
+  notify(t(action === "unlinked" ? "toast.unlinked" : "toast.linked"));
+  graphVersion.value += 1;
+  if (note.value?.file_path) {
+    try {
+      note.value = await api(
+        "read?" +
+          new URLSearchParams({
+            project: project.value,
+            path: note.value.file_path,
+          }),
+      );
+    } catch {
+      /* ignore refresh errors if note moved */
+    }
+  }
+}
+function unlinkEdge(info) {
+  run(async () => {
+    await api("relations/delete", {
+      project: project.value,
+      source_path: info.sourcePath,
+      relation_type: info.relationType,
+      target: info.targetLabel,
+    });
+    if (info.bidirectional && info.targetPath && info.sourceLabel) {
+      try {
+        await api("relations/delete", {
+          project: project.value,
+          source_path: info.targetPath,
+          relation_type: info.relationType,
+          target: info.sourceLabel,
+        });
+      } catch {
+        /* reverse line may have different relation_type */
+      }
+    }
+    notify(t("toast.unlinked"));
+    graphVersion.value += 1;
+  });
 }
 function edit(n) {
   draft.value = n
@@ -629,6 +681,9 @@ function onModalKey(e) {
                   <PanelLeft />{{ t("library.list") }}
                 </button>
                 <div class="spacer"></div>
+                <button class="secondary" @click="openLinkModal(note, null)">
+                  <Link2 />{{ t("library.link") }}
+                </button>
                 <button class="secondary" @click="edit(note)">
                   <Pencil />{{ t("library.edit") }}
                 </button>
@@ -651,7 +706,10 @@ function onModalKey(e) {
           v-if="tab === 2"
           :project="project"
           :api="api"
+          :refresh-token="graphVersion"
           @open-note="openByPath"
+          @link-notes="({ source, target }) => openLinkModal(source, target)"
+          @unlink-edge="unlinkEdge"
         />
 
         <template v-if="tab === 3">
@@ -987,5 +1045,14 @@ function onModalKey(e) {
       </div>
     </div>
   </template>
+  <LinkModal
+    :open="linkState.open"
+    :project="project"
+    :source="linkState.source"
+    :initial-target="linkState.target"
+    :api="api"
+    @close="closeLinkModal"
+    @changed="onLinkChanged"
+  />
   <div v-if="toast" class="toast" role="status"><ShieldCheck />{{ toast }}</div>
 </template>

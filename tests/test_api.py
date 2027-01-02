@@ -232,3 +232,104 @@ def test_graph_and_backup_endpoints(hub_client):
     assert b.status_code == 200
     assert b.json()["verified"] is True
     assert b.json()["coverage"] == ["hub_state", "notes", "postgres"]
+
+
+def test_manual_relation_create_dedup_and_delete(hub_client, monkeypatch):
+    client, app_mod, _, _ = hub_client
+    notes_db = {
+        "a1.md": {
+            "file_path": "a1.md",
+            "title": "Alpha One",
+            "checksum": "chk-a1-1",
+            "content": "---\ntitle: Alpha One\n---\n\nBody A1\n",
+        },
+        "a2.md": {
+            "file_path": "a2.md",
+            "title": "Alpha Two",
+            "checksum": "chk-a2-1",
+            "content": "---\ntitle: Alpha Two\n---\n\nBody A2\n",
+        },
+    }
+
+    async def fake_bm(tool, **kwargs):
+        if tool == "read":
+            return dict(notes_db[kwargs["identifier"]])
+        if tool == "write":
+            ident = kwargs["identifier"]
+            cur = notes_db[ident]
+            if kwargs.get("expected_checksum") != cur["checksum"]:
+                raise AssertionError("checksum mismatch")
+            cur["content"] = kwargs["content"]
+            cur["checksum"] = cur["checksum"] + "x"
+            return dict(cur)
+        raise AssertionError(tool)
+
+    monkeypatch.setattr(app_mod, "bm", fake_bm)
+
+    # Project notes list
+    pn = client.get("/api/project-notes?project=alpha")
+    assert pn.status_code == 200
+    assert len(pn.json()["rows"]) == 3
+
+    # Bidirectional link creation
+    r = client.post(
+        "/api/relations",
+        json={
+            "project": "alpha",
+            "source_path": "a1.md",
+            "target_path": "a2.md",
+            "relation_type": "relates_to",
+            "context": "manual link",
+            "bidirectional": True,
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["source_added"] is True
+    assert r.json()["target_added"] is True
+    assert "- relates_to [[Alpha Two]] (manual link)" in notes_db["a1.md"]["content"]
+    assert "- relates_to [[Alpha One]] (manual link)" in notes_db["a2.md"]["content"]
+
+    # Duplicate rejected with 409
+    dup = client.post(
+        "/api/relations",
+        json={
+            "project": "alpha",
+            "source_path": "a1.md",
+            "target_path": "a2.md",
+            "relation_type": "relates_to",
+            "bidirectional": True,
+        },
+    )
+    assert dup.status_code == 409
+
+    # List outgoing relations
+    listed = client.get("/api/relations?project=alpha&path=a1.md").json()
+    assert len(listed["relations"]) == 1
+    assert listed["relations"][0]["target"] == "Alpha Two"
+
+    # Stale checksum rejected on delete
+    stale = client.post(
+        "/api/relations/delete",
+        json={
+            "project": "alpha",
+            "source_path": "a1.md",
+            "relation_type": "relates_to",
+            "target": "Alpha Two",
+            "checksum": "wrong-checksum",
+        },
+    )
+    assert stale.status_code == 409
+
+    # Valid delete removes relation
+    deleted = client.post(
+        "/api/relations/delete",
+        json={
+            "project": "alpha",
+            "source_path": "a1.md",
+            "relation_type": "relates_to",
+            "target": "Alpha Two",
+            "checksum": listed["checksum"],
+        },
+    )
+    assert deleted.status_code == 200
+    assert "Alpha Two" not in notes_db["a1.md"]["content"]

@@ -1421,6 +1421,200 @@ label.inline {
   position: relative;
 }
 
+.graph-canvas-wrap {
+  position: relative;
+  overflow: hidden;
+}
+
+.graph-canvas-wrap.connecting {
+  cursor: crosshair;
+}
+
+.connect-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.connect-line {
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-dasharray: 5 5;
+  stroke-linecap: round;
+  opacity: 0.9;
+}
+
+.connect-dot {
+  fill: var(--accent);
+  opacity: 0.95;
+}
+
+.connect-target-ring {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.connect-banner {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-ring);
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+
+.ctx-menu {
+  position: absolute;
+  z-index: 12;
+  min-width: 168px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-shadow: var(--shadow-lg);
+  border-color: var(--line-strong);
+}
+
+.ctx-menu button {
+  justify-content: flex-start;
+  padding: 8px 10px;
+  font-size: 13px;
+  border-radius: 7px;
+  width: 100%;
+}
+
+.link-dialog {
+  width: min(520px, 100%);
+}
+
+.link-endpoints {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.link-badge {
+  flex: 1;
+  min-width: 150px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.link-badge.target {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+
+.link-badge strong {
+  color: var(--ink);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.link-badge .mono {
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.link-arrow {
+  color: var(--accent);
+}
+
+.link-select {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.link-presets {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.link-presets small {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.preset-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+
+.preset-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.link-bi {
+  margin-top: 14px;
+}
+
+.existing-rels {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.existing-rels > small {
+  display: block;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.rel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rel-row {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  gap: 8px;
+}
+
+.rel-target {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.rel-target span {
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.rel-empty {
+  font-size: 12.5px;
+  color: var(--dim);
+}
+
 .cy-canvas {
   width: 100%;
   height: 62vh;
