@@ -46,12 +46,25 @@ networks = [
     ipaddress.ip_network(n) for n in os.getenv("ALLOW_NETS", "127.0.0.1/32").split(",")
 ]
 hosts = set(os.environ["PUBLIC_HOSTS"].split(","))
-admin = (config / "admin").read_text().strip()
-if len(admin) < 20:
-    raise RuntimeError(
-        "Provide a random administrator password of at least 20 characters"
-    )
 store = HubStore(os.getenv("STATE_DB", "/state/hub.db"))
+if not store.has_admin_password():
+    bootstrap_hash = os.getenv("ADMIN_PASSWORD_HASH", "").strip()
+    bootstrap_file = config / "admin"
+    if bootstrap_hash:
+        store.set_admin_password_hash(bootstrap_hash, clear_all_sessions=False)
+    elif bootstrap_file.is_file():
+        initial_pw = bootstrap_file.read_text(encoding="utf-8").strip()
+        if len(initial_pw) < 20:
+            raise RuntimeError(
+                "Provide a random administrator password of at least 20 characters"
+            )
+        store.set_admin_password(initial_pw, clear_all_sessions=False)
+        del initial_pw
+    else:
+        raise RuntimeError(
+            "No administrator password configured. Run: "
+            "docker exec -it memory-hub python scripts/reset_password.py"
+        )
 failures = defaultdict(deque)
 bindings: dict[str, tuple[int, int]] = {}
 
@@ -141,10 +154,43 @@ async def login(data: Login, r: Request, response: Response):
         attempts.popleft()
     if len(attempts) >= 10:
         raise HTTPException(429, "尝试过多，请稍后再试")
-    if not secrets.compare_digest(data.password.encode(), admin.encode()):
+    if not store.verify_admin_password(data.password):
         attempts.append(now())
         raise HTTPException(401, "管理密码不正确")
     attempts.clear()
+    session = store.create_session(28800)
+    response.set_cookie(
+        "__Host-hub",
+        session,
+        max_age=28800,
+        httponly=True,
+        secure=True,
+        samesite="strict",
+    )
+    return {"ok": True}
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=256)
+
+
+@app.post("/api/password")
+async def change_password(data: PasswordChange, r: Request, response: Response):
+    attempts = failures[r.client.host]
+    while attempts and attempts[0] < now() - 300:
+        attempts.popleft()
+    if len(attempts) >= 10:
+        raise HTTPException(429, "尝试过多，请稍后再试")
+    if not store.verify_admin_password(data.current_password):
+        attempts.append(now())
+        raise HTTPException(401, "当前管理密码不正确")
+    if secrets.compare_digest(
+        data.current_password.encode("utf-8"), data.new_password.encode("utf-8")
+    ):
+        raise HTTPException(400, "新密码不能与当前密码相同")
+    attempts.clear()
+    store.set_admin_password(data.new_password, clear_all_sessions=True)
     session = store.create_session(28800)
     response.set_cookie(
         "__Host-hub",

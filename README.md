@@ -74,7 +74,7 @@ mkdir -p data secrets
 
 | 文件 | 说明 |
 | --- | --- |
-| `admin` | 高熵随机管理员密码（至少 20 个字符，建议 `openssl rand -hex 32`） |
+| `admin` | *(仅首次初始化可选)* 至少 20 位的高熵随机初始密码；首次启动后自动以 `scrypt` 加盐哈希存入 `hub.db`，随后可删除该明文文件；也可直接运行 `scripts/reset_password.py` 初始化 |
 | `reader` | PostgreSQL 只读角色 `bm_reader` 的密码 |
 | `pg.crt` | PostgreSQL 服务端叶证书 PEM，用于固定 TLS 验证（轮换时同步更新） |
 | `server.crt`、`server.key` | Memory Hub 的 HTTPS 证书链及私钥 |

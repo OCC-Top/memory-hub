@@ -83,8 +83,10 @@ function hide() {
             role="tooltip"
             class="tooltip"
             :class="{ open: hintOpen }"
-            >{{ t("login.hint") }}</span
           >
+            <span>{{ t("login.hint") }}</span>
+            <code class="hint-cmd">{{ t("login.hintCmd") }}</code>
+          </span>
         </span>
       </div>
       <button class="primary block" :disabled="busy">

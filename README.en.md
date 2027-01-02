@@ -74,7 +74,7 @@ Restrict `data/` and `secrets/` to container UID `1000` and the host administrat
 
 | File | Purpose |
 | --- | --- |
-| `admin` | High-entropy random admin password (at least 20 chars, e.g. `openssl rand -hex 32`) |
+| `admin` | *(Optional, first boot only)* High-entropy initial password (min 20 chars); automatically converted to a salted `scrypt` hash in `hub.db` on first start so the plaintext file can be removed, or initialize directly with `scripts/reset_password.py` |
 | `reader` | Password for the read-only PostgreSQL role `bm_reader` |
 | `pg.crt` | Pinned PostgreSQL server leaf certificate PEM (update on rotation) |
 | `server.crt`, `server.key` | HTTPS certificate chain and private key for Memory Hub |

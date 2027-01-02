@@ -333,3 +333,49 @@ def test_manual_relation_create_dedup_and_delete(hub_client, monkeypatch):
     )
     assert deleted.status_code == 200
     assert "Alpha Two" not in notes_db["a1.md"]["content"]
+
+
+def test_admin_password_change_and_no_plaintext_in_db(hub_client, tmp_path):
+    client, app_mod, _, _ = hub_client
+    old_pw = "a" * 32
+    new_pw = "BrandNewStrongPass!2027"
+
+    # Wrong current password -> 401
+    r = client.post(
+        "/api/password",
+        json={"current_password": "wrong-password", "new_password": new_pw},
+    )
+    assert r.status_code == 401
+
+    # Too short new password -> 422
+    r = client.post(
+        "/api/password",
+        json={"current_password": old_pw, "new_password": "short"},
+    )
+    assert r.status_code == 422
+
+    # Same password -> 400
+    r = client.post(
+        "/api/password",
+        json={"current_password": old_pw, "new_password": old_pw},
+    )
+    assert r.status_code == 400
+
+    # Valid password change rotates session and persists scrypt hash
+    r = client.post(
+        "/api/password",
+        json={"current_password": old_pw, "new_password": new_pw},
+    )
+    assert r.status_code == 200
+    # Current client stays authenticated with rotated cookie
+    assert client.get("/api/backup").status_code == 200
+
+    # Plaintext is not stored in hub.db
+    db_bytes = Path(app_mod.store.db_path).read_bytes()
+    assert old_pw.encode() not in db_bytes
+    assert new_pw.encode() not in db_bytes
+
+    # Logout, then verify old password fails and new password succeeds
+    assert client.post("/api/logout", json={}).status_code == 200
+    assert client.post("/api/login", json={"password": old_pw}).status_code == 401
+    assert client.post("/api/login", json={"password": new_pw}).status_code == 200

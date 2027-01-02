@@ -33,6 +33,7 @@ import {
   AlertTriangle,
   Inbox,
   Link2,
+  LockKeyhole,
 } from "@lucide/vue";
 import MarkdownIt from "markdown-it";
 import DOMPurify from "dompurify";
@@ -83,7 +84,8 @@ const rows = ref([]),
   selectedProjects = ref([]),
   chosen = ref(null),
   graphVersion = ref(0),
-  linkState = ref({ open: false, source: null, target: null });
+  linkState = ref({ open: false, source: null, target: null }),
+  pwForm = ref({ current: "", next: "", confirm: "" });
 
 const render = (s) =>
   DOMPurify.sanitize(
@@ -129,6 +131,7 @@ const modalTitle = computed(
       key: t("modal.createToken"),
       project: t("modal.newProject"),
       secret: t("modal.saveToken"),
+      password: t("modal.changePassword"),
     })[modal.value],
 );
 const outcomeClass = (o) => (o === "ok" ? "" : o === "denied" ? "bad" : "warn");
@@ -176,6 +179,7 @@ function close() {
   modal.value = "";
   secret.value = "";
   draft.value = {};
+  pwForm.value = { current: "", next: "", confirm: "" };
   error.value = "";
 }
 async function list() {
@@ -222,6 +226,25 @@ function login() {
     await api("login", { password: pw.value });
     pw.value = "";
     await refresh();
+  });
+}
+function openPasswordModal() {
+  mobile.value = false;
+  pwForm.value = { current: "", next: "", confirm: "" };
+  error.value = "";
+  modal.value = "password";
+}
+function updatePassword() {
+  run(async () => {
+    const f = pwForm.value;
+    if (f.next.length < 12) throw Error(t("error.passwordTooShort"));
+    if (f.next !== f.confirm) throw Error(t("error.passwordMismatch"));
+    await api("password", {
+      current_password: f.current,
+      new_password: f.next,
+    });
+    close();
+    notify(t("toast.passwordChanged"));
   });
 }
 function logout() {
@@ -471,7 +494,10 @@ function onModalKey(e) {
       <div class="foot">
         <i></i> Basic Memory <span>{{ t("app.online") }}</span>
       </div>
-      <button class="logout" @click="logout">
+      <button class="logout" type="button" @click="openPasswordModal">
+        <LockKeyhole />{{ t("app.changePassword") }}
+      </button>
+      <button class="logout" type="button" @click="logout">
         <LogOut />{{ t("app.logout") }}
       </button>
     </aside>
@@ -1020,6 +1046,45 @@ function onModalKey(e) {
             </button>
           </div>
         </template>
+        <form v-else-if="modal === 'password'" @submit.prevent="updatePassword">
+          <p class="dialog-note">{{ t("modal.newPwHint") }}</p>
+          <label
+            >{{ t("modal.currentPw")
+            }}<input
+              type="password"
+              autocomplete="current-password"
+              required
+              v-model="pwForm.current"
+          /></label>
+          <label
+            >{{ t("modal.newPw")
+            }}<input
+              type="password"
+              autocomplete="new-password"
+              minlength="12"
+              maxlength="256"
+              required
+              v-model="pwForm.next"
+          /></label>
+          <label
+            >{{ t("modal.confirmPw")
+            }}<input
+              type="password"
+              autocomplete="new-password"
+              minlength="12"
+              maxlength="256"
+              required
+              v-model="pwForm.confirm"
+          /></label>
+          <div class="dialog-actions">
+            <button class="secondary" type="button" :disabled="busy" @click="close">
+              {{ t("app.close") }}
+            </button>
+            <button class="primary" :disabled="busy">
+              <LockKeyhole />{{ t("modal.savePassword") }}
+            </button>
+          </div>
+        </form>
         <template v-else>
           <p class="dialog-note">
             {{

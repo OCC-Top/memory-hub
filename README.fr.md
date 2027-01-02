@@ -74,7 +74,7 @@ Limitez l'accès à `data/` et `secrets/` à l'UID `1000` du conteneur et à l'a
 
 | Fichier | Rôle |
 | --- | --- |
-| `admin` | Mot de passe administrateur aléatoire à forte entropie (20 caractères minimum, ex. `openssl rand -hex 32`) |
+| `admin` | *(Facultatif, premier démarrage uniquement)* Mot de passe initial à forte entropie (20 caractères min.) ; converti automatiquement en hachage `scrypt` salé dans `hub.db` au premier lancement afin de pouvoir supprimer le fichier en clair, ou initialisé directement via `scripts/reset_password.py` |
 | `reader` | Mot de passe du rôle PostgreSQL en lecture seule `bm_reader` |
 | `pg.crt` | Certificat feuille PEM du serveur PostgreSQL pour la vérification TLS épinglée |
 | `server.crt`, `server.key` | Chaîne de certificats HTTPS et clé privée de Memory Hub |

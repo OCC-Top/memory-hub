@@ -10,12 +10,61 @@ import time
 from pathlib import Path
 
 
+MIN_PASSWORD_LEN = 12
+SCRYPT_N = 1 << 15
+SCRYPT_R = 8
+SCRYPT_P = 1
+SCRYPT_DKLEN = 32
+
+
 def now() -> int:
     return int(time.time())
 
 
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def hash_password(password: str) -> str:
+    """Hash a password with scrypt and a random 16-byte salt (never plaintext)."""
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LEN:
+        raise ValueError(f"密码长度至少需要 {MIN_PASSWORD_LEN} 个字符")
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        maxmem=64 * 1024 * 1024,
+        dklen=SCRYPT_DKLEN,
+    )
+    return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${salt.hex()}${derived.hex()}"
+
+
+def verify_password(password: str, stored_hash: str | None) -> bool:
+    """Constant-time verification against a stored scrypt hash."""
+    if not password or not stored_hash:
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 6 or parts[0] != "scrypt":
+        return False
+    try:
+        n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        salt = bytes.fromhex(parts[4])
+        expected = bytes.fromhex(parts[5])
+        derived = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=n,
+            r=r,
+            p=p,
+            maxmem=128 * 1024 * 1024,
+            dklen=len(expected),
+        )
+    except (ValueError, OverflowError):
+        return False
+    return secrets.compare_digest(derived, expected)
 
 
 class HubStore:
@@ -121,6 +170,48 @@ class HubStore:
         if not token:
             return
         self.db.execute("DELETE FROM sessions WHERE digest=?", (digest(token),))
+
+    def clear_sessions(self) -> None:
+        self.db.execute("DELETE FROM sessions")
+
+    # --- Admin Password (scrypt hash only, never plaintext) ---
+
+    def has_admin_password(self) -> bool:
+        row = self.db.execute(
+            "SELECT value FROM settings WHERE key='admin_password_hash'"
+        ).fetchone()
+        return bool(row and str(row["value"]).startswith("scrypt$"))
+
+    def set_admin_password(self, password: str, *, clear_all_sessions: bool = True) -> None:
+        hashed = hash_password(password)
+        self.db.execute(
+            "INSERT INTO settings(key, value) VALUES('admin_password_hash', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (hashed,),
+        )
+        if clear_all_sessions:
+            self.clear_sessions()
+
+    def set_admin_password_hash(
+        self, stored_hash: str, *, clear_all_sessions: bool = True
+    ) -> None:
+        if not stored_hash or not stored_hash.startswith("scrypt$"):
+            raise ValueError("Invalid scrypt hash format")
+        self.db.execute(
+            "INSERT INTO settings(key, value) VALUES('admin_password_hash', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (stored_hash,),
+        )
+        if clear_all_sessions:
+            self.clear_sessions()
+
+    def verify_admin_password(self, password: str) -> bool:
+        row = self.db.execute(
+            "SELECT value FROM settings WHERE key='admin_password_hash'"
+        ).fetchone()
+        if not row:
+            return False
+        return verify_password(password, str(row["value"]))
 
     # --- Agent Keys ---
 

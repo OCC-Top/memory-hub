@@ -126,3 +126,47 @@ def test_merge_revocations_prevents_resurrection(tmp_path):
         assert s_restored.list_keys()[0]["revoked"] is not None
     finally:
         s_restored.close()
+
+
+def test_admin_password_scrypt_hashing_and_cli_reset(tmp_path, monkeypatch):
+    import io
+    from scripts import reset_password
+
+    db_path = tmp_path / "hub.db"
+    store = HubStore(db_path)
+    try:
+        assert store.has_admin_password() is False
+        with pytest.raises(ValueError):
+            store.set_admin_password("short")
+        secret_pw = "MySuperSecretAdminPass!2027"
+        tok = store.create_session()
+        assert store.verify_session(tok) is True
+        store.set_admin_password(secret_pw, clear_all_sessions=True)
+        assert store.has_admin_password() is True
+        assert store.verify_admin_password(secret_pw) is True
+        assert store.verify_admin_password("wrong-password-123") is False
+        # Existing sessions were invalidated on password change
+        assert store.verify_session(tok) is False
+    finally:
+        store.close()
+
+    # Plaintext password must NEVER appear in SQLite bytes
+    assert secret_pw.encode("utf-8") not in db_path.read_bytes()
+
+    # CLI reset via --stdin updates hash and clears active sessions
+    store = HubStore(db_path, clear_sessions=False)
+    active_sess = store.create_session()
+    store.close()
+
+    new_pw = "ResetViaTerminalCLI#2027"
+    monkeypatch.setattr("sys.stdin", io.StringIO(new_pw + "\n"))
+    assert reset_password.main(["--state-db", str(db_path), "--stdin"]) == 0
+    assert new_pw.encode("utf-8") not in db_path.read_bytes()
+
+    store = HubStore(db_path, clear_sessions=False)
+    try:
+        assert store.verify_admin_password(secret_pw) is False
+        assert store.verify_admin_password(new_pw) is True
+        assert store.verify_session(active_sess) is False
+    finally:
+        store.close()
