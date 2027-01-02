@@ -6,7 +6,7 @@
 
 简体中文 | [English](README.en.md) | [Français](README.fr.md)
 
-[![Release](https://img.shields.io/badge/release-v1.1.3-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
+[![Release](https://img.shields.io/badge/release-v1.2.0-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
 [![License](https://img.shields.io/badge/license-MITNC--1.1-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13+-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-22+-339933.svg)](https://nodejs.org/)
@@ -66,12 +66,12 @@ AI Agents (HTTPS + Bearer Token) ─► Memory Hub (FastAPI + Vue 3 + SQLite)
 从 [Releases](https://github.com/OCC-Top/memory-hub/releases/latest) 下载预构建安装包与校验文件：
 
 ```bash
-curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.1.3/memory-hub-v1.1.3.tar.gz
-curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.1.3/SHA256SUMS.txt
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.2.0/memory-hub-v1.2.0.tar.gz
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.2.0/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
-tar -xzf memory-hub-v1.1.3.tar.gz
-cd memory-hub-v1.1.3
+tar -xzf memory-hub-v1.2.0.tar.gz
+cd memory-hub-v1.2.0
 chmod +x install.sh
 ./install.sh
 ```

@@ -51,9 +51,9 @@ backup_status_file = Path(os.getenv("BACKUP_STATUS_FILE", "/state/backup-status.
 try:
     APP_VERSION = json.loads(
         (Path(__file__).resolve().parent / "package.json").read_text(encoding="utf-8")
-    ).get("version", "1.1.3")
+    ).get("version", "1.2.0")
 except Exception:
-    APP_VERSION = "1.1.3"
+    APP_VERSION = "1.2.0"
 MCP_SERVER_DISCOVER_MODE = os.getenv("MCP_SERVER_DISCOVER_MODE", "compat").strip().lower()
 MCP_EMPTY_RESOURCES = os.getenv("MCP_EMPTY_RESOURCES", "1").strip() == "1"
 LOCAL_PROTOCOL_METHODS = frozenset(

@@ -55,42 +55,42 @@ let shiftGrabbedNode = null;
 function cyStyle(isDark, fontSize = 10.5, maxW = 100) {
   const palette = isDark
     ? {
-        canvas: "#0c0f12",
-        dot: "#38d6f5",
-        dotBorder: "#b5f4ff",
-        dotGlow: "#22c3e6",
-        dotGlowOpacity: 0.32,
-        iso: "#f0b248",
-        isoBorder: "#fde3ad",
-        isoGlow: "#f0b248",
-        brk: "#f26c67",
-        brkBg: "#2c1416",
-        brkGlow: "#f26c67",
-        label: "#dce6ed",
+        canvas: "#090b12",
+        dot: "#6384ff",
+        dotBorder: "#c7d2fe",
+        dotGlow: "#6366f1",
+        dotGlowOpacity: 0.34,
+        iso: "#eab308",
+        isoBorder: "#fef08a",
+        isoGlow: "#eab308",
+        brk: "#e5484d",
+        brkBg: "#2c1418",
+        brkGlow: "#e5484d",
+        label: "#dde2ee",
         labelFocus: "#ffffff",
         brkLabel: "#f59894",
-        edge: "#4a6370",
-        edgeBi: "#22c3e6",
-        edgeBrk: "#e0625d",
+        edge: "#47516b",
+        edgeBi: "#8b5cf6",
+        edgeBrk: "#e5484d",
       }
     : {
-        canvas: "#f9f7f2",
-        dot: "#0ea5c6",
-        dotBorder: "#dff7fc",
-        dotGlow: "#1fb6d5",
+        canvas: "#f8f9fc",
+        dot: "#3b5bdb",
+        dotBorder: "#e0e7ff",
+        dotGlow: "#6366f1",
         dotGlowOpacity: 0.24,
-        iso: "#c88622",
-        isoBorder: "#fef4dc",
-        isoGlow: "#d99a36",
-        brk: "#c43b37",
-        brkBg: "#fdeceb",
-        brkGlow: "#d45550",
-        label: "#26363d",
-        labelFocus: "#0c181d",
-        brkLabel: "#b4322e",
-        edge: "#9ab0b8",
-        edgeBi: "#0d9ab8",
-        edgeBrk: "#d45550",
+        iso: "#ca8a04",
+        isoBorder: "#fef9c3",
+        isoGlow: "#eab308",
+        brk: "#dc2626",
+        brkBg: "#feecec",
+        brkGlow: "#dc2626",
+        label: "#1f2937",
+        labelFocus: "#0b0d14",
+        brkLabel: "#b91c1c",
+        edge: "#98a2b8",
+        edgeBi: "#7c3aed",
+        edgeBrk: "#dc2626",
       };
 
   return [
@@ -813,20 +813,19 @@ onBeforeUnmount(() => {
           : t("graph.connectHint")
       }}</span>
       <div class="spacer"></div>
+      <kbd class="kbd">Esc</kbd>
       <button class="secondary sm" type="button" @click="cancelLinking">
         <X />{{ t("graph.cancelConnect") }}
       </button>
     </div>
 
-    <div v-if="stats" class="row graph-meta">
-      <span class="pill">{{ t("graph.notes", { n: stats.total_notes }) }}</span>
-      <span class="pill">{{ t("graph.loaded", { n: loadedCount }) }}</span>
-      <span class="pill">{{ t("graph.bi", { n: stats.bidirectional_pairs }) }}</span>
-      <span class="pill warn">{{ t("graph.iso", { n: stats.isolated_notes }) }}</span>
-      <span class="pill bad">{{ t("graph.brk", { n: stats.broken_links }) }}</span>
-      <span v-if="stats.truncated" class="pill warn">
-        {{ t("graph.truncated") }}
-      </span>
+    <div v-if="stats" class="graph-metrics">
+      <span class="graph-metric">{{ t("graph.notes") }} <strong class="num">{{ stats.total_notes }}</strong></span>
+      <span class="graph-metric">{{ t("graph.loaded") }} <strong class="num">{{ loadedCount }}</strong></span>
+      <span class="graph-metric">{{ t("graph.bi") }} <strong class="num">{{ stats.bidirectional_pairs }}</strong></span>
+      <span class="graph-metric">{{ t("graph.iso") }} <strong class="num">{{ stats.isolated_notes }}</strong></span>
+      <span class="graph-metric" :class="{ 'has-broken': stats.broken_links > 0 }">{{ t("graph.brk") }} <strong class="num">{{ stats.broken_links }}</strong></span>
+      <span v-if="stats.truncated" class="pill warn">{{ t("graph.truncated") }}</span>
     </div>
 
     <div v-if="err" class="err row" role="alert">
@@ -927,9 +926,10 @@ onBeforeUnmount(() => {
       <div v-if="selected" class="row graph-detail">
         <div class="graph-detail-info">
           <strong>{{ selected.label }}</strong>
-          <p v-if="selected.file_path">
-            {{ t("graph.degree", { path: selected.file_path, n: selected.degree }) }}
-          </p>
+          <div v-if="selected.file_path" class="graph-detail-meta">
+            <span class="mono">{{ selected.file_path }}</span>
+            <span class="num">{{ t("graph.degreeLabel", { n: selected.degree }) }}</span>
+          </div>
           <p v-else>{{ t("graph.brokenTarget") }}</p>
         </div>
         <div class="spacer"></div>

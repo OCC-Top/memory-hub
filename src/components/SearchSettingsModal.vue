@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, watch } from "vue";
-import { X, SlidersHorizontal, Check, AlertTriangle, Cpu } from "@lucide/vue";
+import { X, SlidersHorizontal, Check, AlertTriangle } from "@lucide/vue";
 import { useI18n } from "../i18n/index.js";
 
 const props = defineProps({
@@ -88,26 +88,25 @@ function onKey(e) {
 
       <form @submit.prevent="save">
         <div class="model-section" v-if="activeModelObj">
-          <div class="model-head">
-            <strong>{{ t("searchSettings.modelTitle") }}</strong>
-          </div>
-          <div class="model-card on active-readonly">
-            <div class="row model-card-top">
-              <Cpu class="model-ico" />
-              <strong>{{ activeModelObj.label }}</strong>
-              <div class="spacer"></div>
-              <span class="pill">{{ t("searchSettings.activeBadge") }}</span>
+          <div class="model-title">{{ t("searchSettings.modelTitle") }}</div>
+          <div class="model-name mono">{{ activeModelObj.label }}</div>
+          <p class="sim-hint">{{ te("searchSettings.desc." + activeModelObj.id, "") }}</p>
+          <div class="model-kv">
+            <div>
+              <span>{{ t("searchSettings.dims") }}</span>
+              <strong class="num">{{ settings.active_dimensions || activeModelObj.dimensions }}</strong>
             </div>
-            <p class="model-desc">{{ te("searchSettings.desc." + activeModelObj.id, "") }}</p>
-            <div class="row model-meta">
-              <span>{{ t("searchSettings.dims", { n: settings.active_dimensions || activeModelObj.dimensions }) }}</span>
-              <span>{{ t("searchSettings.ram", { ram: activeModelObj.ram_hint }) }}</span>
-              <span>{{ t("searchSettings.disk", { mb: activeModelObj.disk_mb }) }}</span>
-              <span>{{
-                t("searchSettings.recSim", {
-                  sim: activeModelObj.recommended_min_similarity.toFixed(2),
-                })
-              }}</span>
+            <div>
+              <span>{{ t("searchSettings.ram") }}</span>
+              <strong class="num">{{ activeModelObj.ram_hint }}</strong>
+            </div>
+            <div>
+              <span>{{ t("searchSettings.disk") }}</span>
+              <strong class="num">{{ activeModelObj.disk_mb }} MB</strong>
+            </div>
+            <div>
+              <span>{{ t("searchSettings.recSim") }}</span>
+              <strong class="num">≥ {{ activeModelObj.recommended_min_similarity.toFixed(2) }}</strong>
             </div>
           </div>
           <p class="sim-hint">{{ t("searchSettings.modelInstallHint") }}</p>

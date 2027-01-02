@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, defineAsyncComponent } from "vue";
+import { ref, computed, onMounted, onBeforeUnmount, defineAsyncComponent } from "vue";
 import {
   Layers,
   LayoutDashboard,
@@ -12,11 +12,7 @@ import {
   Plus,
   FileText,
   ArrowUpRight,
-  Activity,
-  Database,
-  Binary,
   RefreshCw,
-  ChevronRight,
   Menu,
   X,
   Pencil,
@@ -29,12 +25,12 @@ import {
   ArrowLeft,
   ArrowRight,
   Download,
-  HardDrive,
   AlertTriangle,
   Inbox,
   Link2,
   LockKeyhole,
   SlidersHorizontal,
+  CircleHelp,
 } from "@lucide/vue";
 import MarkdownIt from "markdown-it";
 import DOMPurify from "dompurify";
@@ -67,6 +63,10 @@ const logged = ref(null),
   auditAgent = ref(""),
   auditOutcome = ref(""),
   auditCategory = ref(""),
+  auditTipOpen = ref(false),
+  loadingList = ref(false),
+  loadingAudit = ref(false),
+  searchInput = ref(null),
   busy = ref(false),
   error = ref(""),
   toast = ref(""),
@@ -119,21 +119,34 @@ const render = (s) =>
 const active = (k) => !k.revoked && k.expires > Date.now() / 1000;
 const address = location.origin + "/mcp";
 const pageKey = computed(() => nav[tab.value][0]);
+const dbOnline = computed(() => Boolean(data.value.db?.pg));
 const stats = computed(() => [
   [
     "notes",
     data.value.projects.reduce((s, p) => s + (p.notes || 0), 0),
-    FileText,
-    1,
+    () => go(1),
   ],
-  ["vectors", data.value.db.vectors, Binary, 1],
-  ["projects", data.value.projects.length, Folders, 3],
-  ["activeTokens", keys.value.filter(active).length, KeyRound, 4],
+  ["vectors", data.value.db.vectors, () => (searchSettingsOpen.value = true)],
+  ["projects", data.value.projects.length, () => go(3)],
+  ["activeTokens", keys.value.filter(active).length, () => go(4)],
 ]);
+const projectShares = computed(() => {
+  const list = [...data.value.projects].sort((a, b) => (b.notes || 0) - (a.notes || 0));
+  const total = list.reduce((s, p) => s + (p.notes || 0), 0);
+  if (!total || list.length < 1) return [];
+  return list.map((p, idx) => ({
+    name: p.name,
+    notes: p.notes || 0,
+    pct: Math.round(((p.notes || 0) / total) * 100),
+    isCurrent: p.name === project.value,
+    tone: p.name === project.value ? "current" : idx % 2 === 1 ? "alt-1" : "alt-2",
+  }));
+});
 const serviceRows = computed(() => [
-  ["Basic Memory", t("overview.mcpConnected")],
+  ["Basic Memory", dbOnline.value ? t("overview.mcpConnected") : t("app.offline")],
   ["PostgreSQL", (data.value.db.pg || "").split(" ")[0] || t("app.empty")],
   ["pgvector", data.value.db.vector || t("app.empty")],
+  [t("overview.model"), searchSettings.value.active_model || t("app.empty")],
   [t("overview.dimensions"), data.value.db.dimensions || t("overview.waitingIndex")],
   [t("overview.dbSize"), ((data.value.db.bytes || 0) / 1048576).toFixed(1) + " MB"],
 ]);
@@ -210,27 +223,84 @@ function close() {
   pwForm.value = { current: "", next: "", confirm: "" };
   error.value = "";
 }
-async function list(opts = {}) {
-  const q = query.value.trim(),
-    p = { project: project.value, page: page.value };
-  if (q) {
-    p.q = q;
-    p.mode = mode.value;
-    if (opts.minSim != null) p.min_similarity = opts.minSim;
+function readUrlState() {
+  const sp = new URLSearchParams(window.location.search);
+  const tKey = sp.get("tab");
+  const idx = nav.findIndex(([k]) => k === tKey);
+  if (idx >= 0) tab.value = idx;
+  const p = sp.get("project");
+  if (p) project.value = p;
+  if (sp.has("q")) query.value = sp.get("q") || "";
+  const m = sp.get("mode");
+  if (m === "hybrid" || m === "vector" || m === "text") mode.value = m;
+  if (sp.has("agent")) auditAgent.value = sp.get("agent") || "";
+  if (sp.has("category")) auditCategory.value = sp.get("category") || "";
+  if (sp.has("outcome")) auditOutcome.value = sp.get("outcome") || "";
+}
+function syncUrlState() {
+  const sp = new URLSearchParams();
+  if (tab.value > 0) sp.set("tab", nav[tab.value][0]);
+  if (project.value) sp.set("project", project.value);
+  if (tab.value === 1) {
+    if (query.value.trim()) sp.set("q", query.value.trim());
+    if (mode.value !== "hybrid") sp.set("mode", mode.value);
   }
-  const r = await api((q ? "search?" : "notes?") + new URLSearchParams(p));
-  rows.value = r.rows;
-  more.value = r.more;
-  note.value = null;
+  if (tab.value === 4) {
+    if (auditAgent.value) sp.set("agent", auditAgent.value);
+    if (auditCategory.value) sp.set("category", auditCategory.value);
+    if (auditOutcome.value) sp.set("outcome", auditOutcome.value);
+  }
+  const qs = sp.toString();
+  const next = qs ? `${location.pathname}?${qs}` : location.pathname;
+  if (next !== `${location.pathname}${location.search}`) {
+    history.replaceState(null, "", next);
+  }
+}
+function onPopState() {
+  readUrlState();
+  if (logged.value) run(refresh);
+}
+function onGlobalKey(e) {
+  if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+  const tag = e.target?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
+  if (tab.value === 1 && !modal.value && searchInput.value) {
+    e.preventDefault();
+    searchInput.value.focus();
+  }
+}
+async function list(opts = {}) {
+  loadingList.value = true;
+  try {
+    const q = query.value.trim(),
+      p = { project: project.value, page: page.value };
+    if (q) {
+      p.q = q;
+      p.mode = mode.value;
+      if (opts.minSim != null) p.min_similarity = opts.minSim;
+    }
+    const r = await api((q ? "search?" : "notes?") + new URLSearchParams(p));
+    rows.value = r.rows;
+    more.value = r.more;
+    if (opts.clearNote !== false) note.value = null;
+  } finally {
+    loadingList.value = false;
+  }
 }
 async function loadAudit() {
-  const params = new URLSearchParams({ limit: "80" });
-  if (auditAgent.value) params.set("agent_id", auditAgent.value);
-  if (auditOutcome.value) params.set("outcome", auditOutcome.value);
-  if (auditCategory.value) params.set("category", auditCategory.value);
-  const res = await api("audit?" + params);
-  auditRows.value = res.rows;
-  retentionDays.value = res.retention_days;
+  loadingAudit.value = true;
+  try {
+    const params = new URLSearchParams({ limit: "80" });
+    if (auditAgent.value) params.set("agent_id", auditAgent.value);
+    if (auditOutcome.value) params.set("outcome", auditOutcome.value);
+    if (auditCategory.value) params.set("category", auditCategory.value);
+    const res = await api("audit?" + params);
+    auditRows.value = res.rows;
+    retentionDays.value = res.retention_days;
+    syncUrlState();
+  } finally {
+    loadingAudit.value = false;
+  }
 }
 async function refresh() {
   const s = await api("status");
@@ -244,19 +314,27 @@ async function refresh() {
   } catch {
     /* keep defaults if endpoint unavailable */
   }
+  syncUrlState();
   if (tab.value === 4) await loadAudit();
   await list();
   logged.value = true;
 }
-onMounted(() =>
+onMounted(() => {
+  readUrlState();
+  window.addEventListener("popstate", onPopState);
+  window.addEventListener("keydown", onGlobalKey);
   run(async () => {
     try {
       await refresh();
     } catch (e) {
       if (logged.value !== false) throw e;
     }
-  }),
-);
+  });
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("popstate", onPopState);
+  window.removeEventListener("keydown", onGlobalKey);
+});
 function login() {
   run(async () => {
     await api("login", { password: pw.value });
@@ -297,8 +375,8 @@ function go(i, p = project.value) {
     query.value = "";
     relaxedSearch.value = false;
     page.value = 1;
-    rows.value = [];
     note.value = null;
+    syncUrlState();
     await refresh();
   });
 }
@@ -306,6 +384,7 @@ function find(n = 1) {
   run(async () => {
     relaxedSearch.value = false;
     page.value = n;
+    syncUrlState();
     await list();
   });
 }
@@ -598,7 +677,6 @@ function onModalKey(e) {
           <X />
         </button>
       </div>
-      <small class="side-label">{{ t("app.workspace") }}</small>
       <nav class="side-nav">
         <button
           v-for="([key, icon], i) in nav"
@@ -613,7 +691,9 @@ function onModalKey(e) {
       <div class="spacer"></div>
       <div class="side-prefs"><PrefSwitcher /></div>
       <div class="foot">
-        <i></i> Basic Memory <span>{{ t("app.online") }}</span>
+        <span class="foot-dot" :class="{ off: !dbOnline }"></span>
+        <span>Basic Memory</span>
+        <span class="foot-state">{{ dbOnline ? t("app.online") : t("app.offline") }}</span>
       </div>
       <button class="logout" type="button" @click="openPasswordModal">
         <LockKeyhole />{{ t("app.changePassword") }}
@@ -632,18 +712,8 @@ function onModalKey(e) {
         >
           <Menu />
         </button>
-        <span class="crumb-root">{{ t("app.hub") }}</span>
-        <ChevronRight class="crumb-sep" />
-        <strong class="crumb-current">{{ t("nav." + pageKey) }}</strong>
+        <h1 class="page-title">{{ t("page." + pageKey + ".title") }}</h1>
         <div class="spacer"></div>
-        <button
-          class="icon"
-          :title="t('app.refresh')"
-          :aria-label="t('app.refresh')"
-          @click="run(refresh)"
-        >
-          <RefreshCw :class="{ spin: busy }" />
-        </button>
         <select
           class="project-select"
           :aria-label="t('app.currentProject')"
@@ -653,33 +723,34 @@ function onModalKey(e) {
         >
           <option v-for="p in data.projects" :key="p.name">{{ p.name }}</option>
         </select>
+        <button class="primary topbar-cta" :disabled="busy" @click="add">
+          <Plus /><span class="hide-sm">{{ t("action." + addLabels[tab]) }}</span>
+        </button>
+        <button
+          class="icon"
+          :title="t('app.refresh')"
+          :aria-label="t('app.refresh')"
+          @click="run(refresh)"
+        >
+          <RefreshCw :class="{ spin: busy }" />
+        </button>
         <div class="top-prefs"><PrefSwitcher /></div>
       </header>
       <section class="content">
-        <div class="row heading">
-          <div class="heading-text">
-            <h1>{{ t("page." + pageKey + ".title") }}</h1>
-            <p>{{ t("page." + pageKey + ".sub", { project }) }}</p>
-          </div>
-          <button class="primary" :disabled="busy" @click="add">
-            <Plus />{{ t("action." + addLabels[tab]) }}
-          </button>
-        </div>
         <div v-if="error && !modal" class="err" role="alert">
           <AlertTriangle />{{ error }}
         </div>
+        <div :key="pageKey" class="view-enter">
 
         <template v-if="tab === 0">
           <div class="stats">
             <button
-              v-for="[key, v, icon, i] in stats"
+              v-for="[key, v, handler] in stats"
               :key="key"
               class="card stat"
-              @click="go(i)"
+              @click="handler"
             >
-              <div class="row stat-label">
-                <component :is="icon" />{{ t("stats." + key) }}
-              </div>
+              <span class="stat-label">{{ t("stats." + key) }}</span>
               <b>{{ v ?? t("app.empty") }}</b>
             </button>
           </div>
@@ -691,20 +762,53 @@ function onModalKey(e) {
                   {{ project }} <ArrowUpRight />
                 </button>
               </div>
-              <button
-                class="item"
-                v-for="r in rows.slice(0, 7)"
-                :key="r.file_path"
-                @click="open(r)"
-              >
-                <FileText />
-                <div>
-                  <strong>{{ r.title }}</strong>
-                  <p>{{ r.file_path }}</p>
+              <div v-if="projectShares.length" class="dist-block">
+                <div class="dist-bar" role="presentation">
+                  <div
+                    v-for="s in projectShares"
+                    :key="s.name"
+                    class="dist-seg"
+                    :class="s.tone"
+                    :style="{ flexGrow: Math.max(s.notes, 1) }"
+                    :title="`${s.name}: ${s.notes} (${s.pct}%)`"
+                  ></div>
                 </div>
-                <time>{{ time(r.updated_at) }}</time>
-              </button>
-              <div class="empty" v-if="!rows.length">
+                <div class="dist-legend">
+                  <button
+                    v-for="s in projectShares"
+                    :key="s.name"
+                    type="button"
+                    class="dist-item"
+                    @click="go(0, s.name)"
+                  >
+                    <span class="dist-swatch" :class="s.tone"></span>
+                    <span>{{ s.name }}</span>
+                    <span class="num">{{ s.notes }}</span>
+                  </button>
+                </div>
+              </div>
+              <div v-if="loadingList && !rows.length" class="skeleton-list" aria-busy="true">
+                <div v-for="n in 4" :key="n" class="skeleton-row">
+                  <div class="skeleton-bar w60"></div>
+                  <div class="skeleton-bar w40"></div>
+                </div>
+              </div>
+              <template v-else-if="rows.length">
+                <button
+                  class="item"
+                  v-for="r in rows.slice(0, 7)"
+                  :key="r.file_path"
+                  @click="open(r)"
+                >
+                  <FileText />
+                  <div>
+                    <strong>{{ r.title }}</strong>
+                    <p>{{ r.file_path }}</p>
+                  </div>
+                  <time>{{ time(r.updated_at) }}</time>
+                </button>
+              </template>
+              <div class="empty" v-else>
                 <Inbox />
                 <p>{{ t("overview.emptyNotes") }}</p>
               </div>
@@ -713,33 +817,27 @@ function onModalKey(e) {
               <div class="card">
                 <div class="row cap">
                   <h2>{{ t("overview.service") }}</h2>
-                  <Activity class="cap-icon" />
                 </div>
                 <div class="details">
                   <div v-for="[k, v] in serviceRows" :key="k">
                     <span>{{ k }}</span><strong>{{ v }}</strong>
                   </div>
                 </div>
-                <div class="tip">
-                  <Database />{{ t("overview.dataTip") }}
-                </div>
               </div>
 
               <div class="card">
                 <div class="row cap">
                   <h2>{{ t("backup.title") }}</h2>
-                  <HardDrive class="cap-icon" />
                 </div>
                 <div class="details" v-if="backup.configured && backup.valid">
                   <div>
                     <span>{{ t("backup.lastSuccess") }}</span>
-                    <strong>{{ time(backup.last_success_at) }}</strong>
+                    <strong class="num">{{ time(backup.last_success_at) }}</strong>
                   </div>
                   <div>
                     <span>{{ t("backup.verify") }}</span>
-                    <span :class="['pill', backup.verified ? '' : 'bad']">{{
-                      backup.verified ? t("backup.verified") : t("backup.verifyFailed")
-                    }}</span>
+                    <span v-if="backup.verified" class="status-dot">{{ t("backup.verified") }}</span>
+                    <span v-else class="pill bad">{{ t("backup.verifyFailed") }}</span>
                   </div>
                   <div>
                     <span>{{ t("backup.coverage") }}</span>
@@ -747,16 +845,16 @@ function onModalKey(e) {
                   </div>
                   <div>
                     <span>{{ t("backup.revokedTokens") }}</span>
-                    <strong>{{ backup.revoked_tokens_count ?? t("app.empty") }}</strong>
+                    <strong class="num">{{ backup.revoked_tokens_count ?? t("app.empty") }}</strong>
                   </div>
                 </div>
-                <div class="tip" v-else>
-                  <HardDrive />{{
+                <p class="detail-empty" v-else>
+                  {{
                     backup.configured
                       ? backup.error || t("backup.badManifest")
                       : t("backup.notConfigured")
                   }}
-                </div>
+                </p>
               </div>
             </div>
           </div>
@@ -765,12 +863,14 @@ function onModalKey(e) {
         <template v-if="tab === 1">
           <form class="search card" role="search" @submit.prevent="find()">
             <Search class="search-icon" /><input
+              ref="searchInput"
               v-model="query"
               type="search"
               :aria-label="t('library.searchPlaceholder')"
               :placeholder="t('library.searchPlaceholder')"
               @search="!query && find()"
             />
+            <kbd v-if="!query" class="kbd search-kbd hide-sm" aria-hidden="true">/</kbd>
             <select v-model="mode" :aria-label="t('library.searchMode')">
               <option value="hybrid">{{ t("library.hybrid") }}</option>
               <option value="vector">{{ t("library.vector") }}</option>
@@ -784,7 +884,9 @@ function onModalKey(e) {
               @click="searchSettingsOpen = true"
             >
               <SlidersHorizontal />
-              <span class="hide-sm num">≥ {{ Number(searchSettings.min_similarity).toFixed(2) }}</span>
+              <span class="hide-sm num">{{
+                t("library.thresholdBtn", { sim: Number(searchSettings.min_similarity).toFixed(2) })
+              }}</span>
             </button>
             <button class="primary" :disabled="busy">
               <Search class="only-sm" /><span class="hide-sm">{{
@@ -801,21 +903,29 @@ function onModalKey(e) {
                   {{ t("library.restoreThreshold") }}
                 </button>
               </div>
-              <button
-                class="item"
-                v-for="(r, i) in rows"
-                :key="i"
-                :class="{ selected: note?.file_path === r.file_path }"
-                @click="open(r)"
-              >
-                <FileText />
-                <div>
-                  <strong>{{ r.title || r.file_path }}</strong>
-                  <p>{{ r.file_path || r.permalink }}</p>
+              <div v-if="loadingList && !rows.length" class="skeleton-list" aria-busy="true">
+                <div v-for="n in 6" :key="n" class="skeleton-row">
+                  <div class="skeleton-bar w80"></div>
+                  <div class="skeleton-bar w60"></div>
                 </div>
-                <time v-if="r.score != null">{{ Number(r.score).toFixed(2) }}</time>
-              </button>
-              <div class="empty" v-if="!rows.length">
+              </div>
+              <template v-else-if="rows.length">
+                <button
+                  class="item"
+                  v-for="(r, i) in rows"
+                  :key="r.file_path || i"
+                  :class="{ selected: note?.file_path === r.file_path }"
+                  @click="open(r)"
+                >
+                  <FileText />
+                  <div>
+                    <strong>{{ r.title || r.file_path }}</strong>
+                    <p>{{ r.file_path || r.permalink }}</p>
+                  </div>
+                  <time v-if="r.score != null">{{ Number(r.score).toFixed(2) }}</time>
+                </button>
+              </template>
+              <div class="empty" v-else>
                 <Inbox />
                 <p>{{ t("library.noMatch") }}</p>
                 <button
@@ -850,7 +960,7 @@ function onModalKey(e) {
             </div>
             <article v-if="note">
               <div class="row tools">
-                <button class="secondary" @click="note = null">
+                <button class="secondary only-mobile" @click="note = null">
                   <PanelLeft />{{ t("library.list") }}
                 </button>
                 <div class="spacer"></div>
@@ -864,9 +974,11 @@ function onModalKey(e) {
                   <Trash2 />{{ t("library.delete") }}
                 </button>
               </div>
-              <h1>{{ note.title }}</h1>
-              <p class="note-path">{{ note.file_path }}</p>
-              <div class="markdown" v-html="render(note.content)"></div>
+              <div class="reader-inner">
+                <h2 class="note-title">{{ note.title }}</h2>
+                <p class="note-path">{{ note.file_path }}</p>
+                <div class="markdown" v-html="render(note.content)"></div>
+              </div>
             </article>
             <div v-else class="empty reader-empty">
               <BookOpen />
@@ -893,14 +1005,14 @@ function onModalKey(e) {
               :key="p.name"
               @click="go(1, p.name)"
             >
-              <div class="row">
-                <Folders /><strong>{{ p.name }}</strong
-                ><span v-if="p.default" class="pill">{{ t("projects.default") }}</span>
+              <div class="row proj-head">
+                <h2 class="proj-name">{{ p.name }}</h2>
+                <span v-if="p.default" class="tag-quiet">{{ t("projects.default") }}</span>
                 <div class="spacer"></div>
                 <ArrowUpRight class="go-icon" />
               </div>
-              <h2>{{ t("projects.notes", { n: p.notes || 0 }) }}</h2>
-              <p>{{ t("projects.updated", { time: time(p.updated) }) }}</p>
+              <p class="proj-count num">{{ t("projects.notes", { n: p.notes || 0 }) }}</p>
+              <p class="proj-updated">{{ t("projects.updated", { time: time(p.updated) }) }}</p>
             </button>
           </div>
           <div class="card empty" v-if="!data.projects.length">
@@ -917,7 +1029,7 @@ function onModalKey(e) {
               <p>{{ address }}</p>
             </div>
             <div class="spacer"></div>
-            <button class="secondary" @click="copy(address)">
+            <button class="secondary sm" @click="copy(address)">
               <Copy />{{ t("tokens.copy") }}
             </button>
           </div>
@@ -925,7 +1037,6 @@ function onModalKey(e) {
             <AlertTriangle />
             <span>{{ t("tokens.legacyWarn", { n: legacyCount }) }}</span>
           </div>
-          <p class="notice">{{ t("tokens.notice") }}</p>
           <div class="card">
             <div class="table">
               <table>
@@ -935,8 +1046,8 @@ function onModalKey(e) {
                     <th>{{ t("tokens.th.scope") }}</th>
                     <th>{{ t("tokens.th.projects") }}</th>
                     <th>{{ t("tokens.th.status") }}</th>
-                    <th>{{ t("tokens.th.stats") }}</th>
-                    <th>{{ t("tokens.th.avg") }}</th>
+                    <th class="num">{{ t("tokens.th.stats") }}</th>
+                    <th class="num">{{ t("tokens.th.avg") }}</th>
                     <th>{{ t("tokens.th.expires") }}</th>
                     <th>{{ t("tokens.th.actions") }}</th>
                   </tr>
@@ -952,36 +1063,37 @@ function onModalKey(e) {
                       <span v-if="k.legacy_all_projects" class="pill warn">{{
                         t("tokens.legacy")
                       }}</span>
-                      <span v-else-if="k.project_mode === 'all'" class="pill">{{
+                      <span v-else-if="k.project_mode === 'all'" class="tag-quiet">{{
                         t("tokens.allProjects")
                       }}</span>
                       <div v-else class="pills">
                         <span
                           v-for="pn in k.allowed_project_names"
                           :key="pn"
-                          class="pill"
+                          class="tag-quiet"
                           >{{ pn }}</span
                         >
                       </div>
                     </td>
                     <td>
-                      <span :class="active(k) ? 'pill' : 'pill muted'">{{
-                        k.revoked
-                          ? t("tokens.revoked")
-                          : active(k)
-                            ? t("tokens.active")
-                            : t("tokens.expired")
+                      <span v-if="!k.revoked && active(k)" class="status-dot">{{
+                        t("tokens.active")
+                      }}</span>
+                      <span v-else class="pill muted">{{
+                        k.revoked ? t("tokens.revoked") : t("tokens.expired")
                       }}</span>
                     </td>
                     <td class="num">
                       {{ k.stats?.ok ?? 0 }} /
-                      <span class="danger">{{ k.stats?.denied ?? 0 }}</span> /
-                      {{ k.stats?.upstream_error ?? 0 }}
+                      <span :class="{ danger: (k.stats?.denied ?? 0) > 0 }">{{
+                        k.stats?.denied ?? 0
+                      }}</span>
+                      / {{ k.stats?.upstream_error ?? 0 }}
                     </td>
                     <td class="num">
                       {{ k.stats?.avg_ms ? k.stats.avg_ms + " ms" : t("app.empty") }}
                     </td>
-                    <td>{{ time(k.expires) }}</td>
+                    <td class="num">{{ time(k.expires) }}</td>
                     <td>
                       <div class="row key-actions">
                         <button
@@ -1032,10 +1144,32 @@ function onModalKey(e) {
 
           <div class="card audit-card">
             <div class="row cap audit-head">
-              <div class="audit-title">
+              <div class="row audit-title">
                 <h2>{{ t("audit.title") }}</h2>
-                <p>{{ t("audit.sub") }}</p>
-                <p class="audit-proto-note">{{ t("audit.protocolNote") }}</p>
+                <span
+                  class="hint-wrap"
+                  @mouseenter="auditTipOpen = true"
+                  @mouseleave="auditTipOpen = false"
+                >
+                  <button
+                    type="button"
+                    class="hint-btn"
+                    :aria-label="t('audit.protocolTipLabel')"
+                    :aria-expanded="auditTipOpen"
+                    @click="auditTipOpen = !auditTipOpen"
+                    @focus="auditTipOpen = true"
+                    @blur="auditTipOpen = false"
+                  >
+                    <CircleHelp aria-hidden="true" />
+                  </button>
+                  <span
+                    role="tooltip"
+                    class="tooltip below"
+                    :class="{ open: auditTipOpen }"
+                  >
+                    {{ t("audit.protocolTip") }}
+                  </span>
+                </span>
               </div>
               <div class="row audit-tools">
                 <select
@@ -1070,29 +1204,20 @@ function onModalKey(e) {
                     {{ t("audit.outcome.upstream_error") }}
                   </option>
                 </select>
-                <button class="secondary" @click="exportAudit('csv')">
+                <button class="secondary sm" @click="exportAudit('csv')">
                   <Download />CSV
                 </button>
-                <button class="secondary" @click="exportAudit('json')">
+                <button class="secondary sm" @click="exportAudit('json')">
                   <Download />JSON
                 </button>
               </div>
             </div>
-            <div class="row prune-bar">
-              <label class="inline" for="mh-retention">{{ t("audit.retention") }}</label>
-              <input
-                id="mh-retention"
-                class="retention"
-                type="number"
-                min="1"
-                max="365"
-                v-model.number="retentionDays"
-              />
-              <button class="secondary" @click="pruneAudit" :disabled="busy">
-                {{ t("audit.prune") }}
-              </button>
+            <div v-if="loadingAudit && !auditRows.length" class="skeleton-list" aria-busy="true">
+              <div v-for="n in 4" :key="n" class="skeleton-row">
+                <div class="skeleton-bar w80"></div>
+              </div>
             </div>
-            <div class="table">
+            <div v-else class="table">
               <table>
                 <thead>
                   <tr>
@@ -1103,37 +1228,38 @@ function onModalKey(e) {
                     <th>{{ t("audit.th.project") }}</th>
                     <th>{{ t("audit.th.outcome") }}</th>
                     <th>{{ t("audit.th.reason") }}</th>
-                    <th>{{ t("audit.th.duration") }}</th>
+                    <th class="num">{{ t("audit.th.duration") }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="a in auditRows" :key="a.id">
-                    <td>{{ time(a.ts) }}</td>
+                    <td class="num">{{ time(a.ts) }}</td>
                     <td>{{ a.agent_name || "#" + (a.agent_id ?? "—") }}</td>
                     <td>
-                      <span
-                        :class="[
-                          'pill',
-                          a.category === 'denied'
-                            ? 'bad'
-                            : a.category === 'protocol'
-                              ? 'muted'
-                              : '',
-                        ]"
-                        >{{
-                          te(
-                            "audit.category." + (a.category || "tool"),
-                            t("audit.category.tool"),
-                          )
-                        }}</span
-                      >
+                      <span v-if="a.category === 'denied'" class="pill bad">{{
+                        t("audit.category.denied")
+                      }}</span>
+                      <span v-else>{{
+                        te(
+                          "audit.category." + (a.category || "tool"),
+                          t("audit.category.tool"),
+                        )
+                      }}</span>
                     </td>
                     <td><code>{{ a.tool }}</code></td>
                     <td>{{ a.project || t("app.empty") }}</td>
                     <td>
-                      <span :class="['pill', outcomeClass(a.outcome)]">{{
-                        te("audit.outcome." + a.outcome, t("audit.outcome.upstream_error"))
-                      }}</span>
+                      <span
+                        v-if="a.outcome !== 'ok'"
+                        :class="['pill', outcomeClass(a.outcome)]"
+                        >{{
+                          te(
+                            "audit.outcome." + a.outcome,
+                            t("audit.outcome.upstream_error"),
+                          )
+                        }}</span
+                      >
+                      <span v-else>{{ t("audit.outcome.ok") }}</span>
                     </td>
                     <td>{{ a.reason || t("app.empty") }}</td>
                     <td class="num">{{ a.duration_ms }} ms</td>
@@ -1141,12 +1267,30 @@ function onModalKey(e) {
                 </tbody>
               </table>
             </div>
-            <div class="empty" v-if="!auditRows.length">
+            <div class="empty" v-if="!loadingAudit && !auditRows.length">
               <Inbox />
               <p>{{ t("audit.empty") }}</p>
             </div>
+            <details class="prune-details">
+              <summary>{{ t("audit.retentionToggle") }}</summary>
+              <div class="row prune-bar">
+                <label class="inline" for="mh-retention">{{ t("audit.retention") }}</label>
+                <input
+                  id="mh-retention"
+                  class="retention"
+                  type="number"
+                  min="1"
+                  max="365"
+                  v-model.number="retentionDays"
+                />
+                <button class="secondary sm" @click="pruneAudit" :disabled="busy">
+                  {{ t("audit.prune") }}
+                </button>
+              </div>
+            </details>
           </div>
         </template>
+        </div>
       </section>
     </main>
 

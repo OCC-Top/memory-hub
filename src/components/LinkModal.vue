@@ -262,10 +262,10 @@ function onKey(e) {
             :key="r.relation_type + ':' + r.target + ':' + r.line_index"
             class="row rel-row"
           >
-            <span class="pill">{{ r.relation_type }}</span>
+            <span class="tag-quiet">{{ r.relation_type }}</span>
             <div class="rel-target">
               <strong>{{ r.target }}</strong>
-              <span v-if="r.context"> · {{ r.context }}</span>
+              <span v-if="r.context" class="rel-context">{{ r.context }}</span>
             </div>
             <button
               class="icon danger"
