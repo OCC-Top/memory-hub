@@ -161,6 +161,41 @@ class HubStore:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS oauth_clients(
+                client_id TEXT PRIMARY KEY,
+                client_secret_digest TEXT,
+                client_name TEXT NOT NULL,
+                redirect_uris TEXT NOT NULL,
+                token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+                created INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS oauth_codes(
+                code_digest TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL,
+                code_challenge TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                project_mode TEXT NOT NULL,
+                allowed_projects TEXT NOT NULL,
+                refresh_ttl_days INTEGER NOT NULL DEFAULT 30,
+                expires INTEGER NOT NULL,
+                used INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS ix_oauth_codes_expires ON oauth_codes(expires);
+            CREATE TABLE IF NOT EXISTS oauth_refresh_tokens(
+                token_digest TEXT PRIMARY KEY,
+                family_id TEXT NOT NULL,
+                agent_id INTEGER NOT NULL,
+                client_id TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                expires INTEGER NOT NULL,
+                used INTEGER,
+                revoked INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS ix_oauth_rt_family ON oauth_refresh_tokens(family_id);
+            CREATE INDEX IF NOT EXISTS ix_oauth_rt_agent ON oauth_refresh_tokens(agent_id);
             """
         )
         cols = {
@@ -182,6 +217,14 @@ class HubStore:
                 "ALTER TABLE agents ADD COLUMN legacy_all_projects INTEGER NOT NULL DEFAULT 0"
             )
             migrated_from_v1 = True
+        if "auth_type" not in cols:
+            self.db.execute(
+                "ALTER TABLE agents ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'manual'"
+            )
+        if "oauth_client_id" not in cols:
+            self.db.execute(
+                "ALTER TABLE agents ADD COLUMN oauth_client_id TEXT"
+            )
         if migrated_from_v1:
             self.db.execute(
                 "UPDATE agents SET legacy_all_projects=1 WHERE project_mode='all'"
@@ -316,7 +359,8 @@ class HubStore:
         rows = self.db.execute(
             """
             SELECT id, name, prefix, scope, created, expires, revoked, used, calls,
-                   project_mode, allowed_projects, legacy_all_projects
+                   project_mode, allowed_projects, legacy_all_projects,
+                   auth_type, oauth_client_id
             FROM agents ORDER BY id DESC
             """
         ).fetchall()
@@ -347,16 +391,22 @@ class HubStore:
         return item
 
     def revoke_key(self, key_id: int) -> None:
+        ts = now()
         self.db.execute(
             "UPDATE agents SET revoked=? WHERE id=? AND revoked IS NULL",
-            (now(), key_id),
+            (ts, key_id),
+        )
+        self.db.execute(
+            "UPDATE oauth_refresh_tokens SET revoked=? WHERE agent_id=? AND revoked IS NULL",
+            (ts, key_id),
         )
 
     def get_key(self, key_id: int) -> dict | None:
         row = self.db.execute(
             """
             SELECT id, name, prefix, scope, created, expires, revoked, used, calls,
-                   project_mode, allowed_projects, legacy_all_projects
+                   project_mode, allowed_projects, legacy_all_projects,
+                   auth_type, oauth_client_id
             FROM agents WHERE id=?
             """,
             (key_id,),
@@ -460,9 +510,331 @@ class HubStore:
         if row["revoked"] is None:
             return "not_revoked"
         self.db.execute(
+            "DELETE FROM oauth_refresh_tokens WHERE agent_id=?", (key_id,)
+        )
+        self.db.execute(
             "DELETE FROM agents WHERE id=? AND revoked IS NOT NULL", (key_id,)
         )
         return "deleted"
+
+    # --- OAuth 2.1 Clients, Codes & Rotating Refresh Tokens ---
+
+    def register_oauth_client(
+        self,
+        client_name: str,
+        redirect_uris: list[str],
+        token_endpoint_auth_method: str = "none",
+        *,
+        max_clients: int = 100,
+    ) -> dict:
+        if token_endpoint_auth_method not in (
+            "none",
+            "client_secret_basic",
+            "client_secret_post",
+        ):
+            raise ValueError("Unsupported token_endpoint_auth_method")
+        if not redirect_uris:
+            raise ValueError("At least one redirect_uri is required")
+        count = self.db.execute("SELECT count(*) FROM oauth_clients").fetchone()[0]
+        if count >= max_clients:
+            raise OverflowError("Maximum registered OAuth clients reached")
+        safe_name = (client_name or "MCP Client").strip()[:64] or "MCP Client"
+        client_id = "mhc_" + secrets.token_urlsafe(18)
+        client_secret: str | None = None
+        secret_digest: str | None = None
+        if token_endpoint_auth_method != "none":
+            client_secret = "mhs_" + secrets.token_urlsafe(32)
+            secret_digest = digest(client_secret)
+        ts = now()
+        self.db.execute(
+            """
+            INSERT INTO oauth_clients(
+                client_id, client_secret_digest, client_name,
+                redirect_uris, token_endpoint_auth_method, created
+            ) VALUES(?, ?, ?, ?, ?, ?)
+            """,
+            (
+                client_id,
+                secret_digest,
+                safe_name,
+                json.dumps(list(dict.fromkeys(redirect_uris)), ensure_ascii=False),
+                token_endpoint_auth_method,
+                ts,
+            ),
+        )
+        result = {
+            "client_id": client_id,
+            "client_name": safe_name,
+            "redirect_uris": list(dict.fromkeys(redirect_uris)),
+            "token_endpoint_auth_method": token_endpoint_auth_method,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "client_id_issued_at": ts,
+        }
+        if client_secret is not None:
+            result["client_secret"] = client_secret
+        return result
+
+    def get_oauth_client(self, client_id: str) -> dict | None:
+        if not client_id:
+            return None
+        row = self.db.execute(
+            """
+            SELECT client_id, client_secret_digest, client_name,
+                   redirect_uris, token_endpoint_auth_method, created
+            FROM oauth_clients WHERE client_id=?
+            """,
+            (client_id,),
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["redirect_uris"] = self._decode_projects(item["redirect_uris"])
+        return item
+
+    @staticmethod
+    def verify_oauth_client_secret(client: dict, client_secret: str | None) -> bool:
+        method = client.get("token_endpoint_auth_method", "none")
+        if method == "none":
+            return True
+        expected = client.get("client_secret_digest")
+        if not expected or not client_secret:
+            return False
+        return secrets.compare_digest(expected, digest(client_secret))
+
+    def create_oauth_code(
+        self,
+        *,
+        client_id: str,
+        redirect_uri: str,
+        code_challenge: str,
+        resource: str,
+        scope: str,
+        project_mode: str,
+        allowed_projects: list[str],
+        refresh_ttl_days: int = 30,
+        ttl_seconds: int = 120,
+    ) -> str:
+        if scope not in ("read", "write"):
+            raise ValueError("Invalid scope")
+        if project_mode not in ("all", "scoped"):
+            raise ValueError("Invalid project_mode")
+        projects: list[str] = []
+        if project_mode == "scoped":
+            projects = list(
+                dict.fromkeys(
+                    p.strip() for p in allowed_projects if isinstance(p, str) and p.strip()
+                )
+            )
+            if not projects:
+                raise ValueError("Scoped grant requires at least one project")
+        ts = now()
+        self.db.execute("DELETE FROM oauth_codes WHERE expires<=?", (ts,))
+        code = "mho_" + secrets.token_urlsafe(32)
+        self.db.execute(
+            """
+            INSERT INTO oauth_codes(
+                code_digest, client_id, redirect_uri, code_challenge, resource,
+                scope, project_mode, allowed_projects, refresh_ttl_days, expires
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                digest(code),
+                client_id,
+                redirect_uri,
+                code_challenge,
+                resource,
+                scope,
+                project_mode,
+                json.dumps(projects, ensure_ascii=False),
+                max(1, min(365, int(refresh_ttl_days))),
+                ts + ttl_seconds,
+            ),
+        )
+        return code
+
+    def consume_oauth_code(
+        self, code: str, client_id: str, redirect_uri: str
+    ) -> dict | None:
+        if not code:
+            return None
+        ts = now()
+        row = self.db.execute(
+            """
+            SELECT code_digest, client_id, redirect_uri, code_challenge, resource,
+                   scope, project_mode, allowed_projects, refresh_ttl_days, expires, used
+            FROM oauth_codes WHERE code_digest=?
+            """,
+            (digest(code),),
+        ).fetchone()
+        if not row:
+            return None
+        if row["used"] is not None or row["expires"] <= ts:
+            return None
+        if row["client_id"] != client_id or row["redirect_uri"] != redirect_uri:
+            return None
+        self.db.execute(
+            "UPDATE oauth_codes SET used=? WHERE code_digest=? AND used IS NULL",
+            (ts, row["code_digest"]),
+        )
+        item = dict(row)
+        item["allowed_projects"] = self._decode_projects(item["allowed_projects"])
+        return item
+
+    def issue_oauth_tokens(
+        self,
+        *,
+        client_id: str,
+        client_name: str,
+        scope: str,
+        project_mode: str,
+        allowed_projects: list[str],
+        resource: str,
+        access_ttl: int = 3600,
+        refresh_ttl_days: int = 30,
+    ) -> dict:
+        ts = now()
+        access_token = "mh_" + secrets.token_urlsafe(32)
+        refresh_token = "mhr_" + secrets.token_urlsafe(32)
+        family_id = "mhf_" + secrets.token_urlsafe(16)
+        safe_name = (client_name or "MCP Client").strip()[:64] or "MCP Client"
+        cur = self.db.execute(
+            """
+            INSERT INTO agents(
+                name, prefix, digest, scope, created, expires,
+                project_mode, allowed_projects, legacy_all_projects,
+                auth_type, oauth_client_id
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, 'oauth', ?)
+            """,
+            (
+                safe_name,
+                access_token[:10],
+                digest(access_token),
+                scope,
+                ts,
+                ts + access_ttl,
+                project_mode,
+                json.dumps(allowed_projects, ensure_ascii=False),
+                client_id,
+            ),
+        )
+        agent_id = cur.lastrowid
+        self.db.execute(
+            """
+            INSERT INTO oauth_refresh_tokens(
+                token_digest, family_id, agent_id, client_id, resource,
+                created, expires
+            ) VALUES(?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                digest(refresh_token),
+                family_id,
+                agent_id,
+                client_id,
+                resource,
+                ts,
+                ts + max(1, min(365, int(refresh_ttl_days))) * 86400,
+            ),
+        )
+        return {
+            "agent_id": agent_id,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_in": access_ttl,
+            "scope": "mcp:write" if scope == "write" else "mcp:read",
+        }
+
+    def rotate_oauth_refresh_token(
+        self, refresh_token: str, client_id: str, *, access_ttl: int = 3600
+    ) -> dict | None:
+        if not refresh_token:
+            return None
+        ts = now()
+        row = self.db.execute(
+            """
+            SELECT token_digest, family_id, agent_id, client_id, resource, expires, used, revoked
+            FROM oauth_refresh_tokens WHERE token_digest=?
+            """,
+            (digest(refresh_token),),
+        ).fetchone()
+        if not row or row["client_id"] != client_id:
+            return None
+        # Replay or post-revocation reuse invalidates the entire family immediately.
+        if row["used"] is not None or row["revoked"] is not None:
+            self.db.execute(
+                "UPDATE oauth_refresh_tokens SET revoked=? WHERE family_id=? AND revoked IS NULL",
+                (ts, row["family_id"]),
+            )
+            self.revoke_key(row["agent_id"])
+            return None
+        agent = self.db.execute(
+            "SELECT id, scope, revoked FROM agents WHERE id=?",
+            (row["agent_id"],),
+        ).fetchone()
+        if row["expires"] <= ts or not agent or agent["revoked"] is not None:
+            self.db.execute(
+                "UPDATE oauth_refresh_tokens SET revoked=? WHERE family_id=? AND revoked IS NULL",
+                (ts, row["family_id"]),
+            )
+            return None
+
+        new_access = "mh_" + secrets.token_urlsafe(32)
+        new_refresh = "mhr_" + secrets.token_urlsafe(32)
+        self.db.execute(
+            "UPDATE oauth_refresh_tokens SET used=? WHERE token_digest=?",
+            (ts, row["token_digest"]),
+        )
+        self.db.execute(
+            "UPDATE agents SET prefix=?, digest=?, expires=? WHERE id=?",
+            (new_access[:10], digest(new_access), ts + access_ttl, row["agent_id"]),
+        )
+        self.db.execute(
+            """
+            INSERT INTO oauth_refresh_tokens(
+                token_digest, family_id, agent_id, client_id, resource,
+                created, expires
+            ) VALUES(?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                digest(new_refresh),
+                row["family_id"],
+                row["agent_id"],
+                client_id,
+                row["resource"],
+                ts,
+                row["expires"],
+            ),
+        )
+        return {
+            "access_token": new_access,
+            "refresh_token": new_refresh,
+            "expires_in": access_ttl,
+            "scope": "mcp:write" if agent["scope"] == "write" else "mcp:read",
+        }
+
+    def revoke_oauth_token(self, token: str) -> bool:
+        if not token:
+            return False
+        d = digest(token)
+        agent_row = self.db.execute(
+            "SELECT id FROM agents WHERE digest=?", (d,)
+        ).fetchone()
+        if agent_row:
+            self.revoke_key(agent_row["id"])
+            return True
+        rt_row = self.db.execute(
+            "SELECT agent_id, family_id FROM oauth_refresh_tokens WHERE token_digest=?",
+            (d,),
+        ).fetchone()
+        if rt_row:
+            ts = now()
+            self.db.execute(
+                "UPDATE oauth_refresh_tokens SET revoked=? WHERE family_id=? AND revoked IS NULL",
+                (ts, rt_row["family_id"]),
+            )
+            self.revoke_key(rt_row["agent_id"])
+            return True
+        return False
 
     def record_call(self, key_id: int) -> None:
         self.db.execute(

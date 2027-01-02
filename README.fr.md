@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README.en.md) | Français
 
-[![Release](https://img.shields.io/badge/release-v1.2.0-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
+[![Release](https://img.shields.io/badge/release-v1.2.1-087968.svg)](https://github.com/OCC-Top/memory-hub/releases)
 [![License](https://img.shields.io/badge/license-MITNC--1.1-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13+-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-22+-339933.svg)](https://nodejs.org/)
@@ -66,12 +66,12 @@ Le modèle d’embedding est choisi **lors de l’installation** via `./install.
 Téléchargez l’archive précompilée et son fichier de contrôle depuis [Releases](https://github.com/OCC-Top/memory-hub/releases/latest) :
 
 ```bash
-curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.2.0/memory-hub-v1.2.0.tar.gz
-curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.2.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.2.1/memory-hub-v1.2.1.tar.gz
+curl -fsSLO https://github.com/OCC-Top/memory-hub/releases/download/v1.2.1/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
-tar -xzf memory-hub-v1.2.0.tar.gz
-cd memory-hub-v1.2.0
+tar -xzf memory-hub-v1.2.1.tar.gz
+cd memory-hub-v1.2.1
 chmod +x install.sh
 ./install.sh
 ```

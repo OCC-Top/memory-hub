@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import ipaddress
@@ -14,12 +15,13 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+from urllib.parse import parse_qs, urlencode
 
 import asyncpg
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -35,6 +37,15 @@ from hub.authz import (
 )
 from hub.backup import read_backup_status
 from hub.graph import GraphPermissionError, fetch_project_graph
+from hub.oauth import (
+    authorization_server_metadata,
+    parse_requested_scope,
+    protected_resource_metadata,
+    render_authorize_page,
+    validate_redirect_uri,
+    validate_resource_uri,
+    verify_pkce_s256,
+)
 from hub.relations import add_relation_line, parse_relations, remove_relation_line
 from hub.store import (
     EMBEDDING_BY_DIMS,
@@ -51,15 +62,22 @@ backup_status_file = Path(os.getenv("BACKUP_STATUS_FILE", "/state/backup-status.
 try:
     APP_VERSION = json.loads(
         (Path(__file__).resolve().parent / "package.json").read_text(encoding="utf-8")
-    ).get("version", "1.2.0")
+    ).get("version", "1.2.1")
 except Exception:
-    APP_VERSION = "1.2.0"
+    APP_VERSION = "1.2.1"
 MCP_SERVER_DISCOVER_MODE = os.getenv("MCP_SERVER_DISCOVER_MODE", "compat").strip().lower()
 MCP_EMPTY_RESOURCES = os.getenv("MCP_EMPTY_RESOURCES", "1").strip() == "1"
+OAUTH_ENABLED = os.getenv("OAUTH_ENABLED", "1").strip() == "1"
+OAUTH_DCR_ENABLED = os.getenv("OAUTH_DCR_ENABLED", "1").strip() == "1"
+OAUTH_ACCESS_TTL = max(300, min(86400, int(os.getenv("OAUTH_ACCESS_TTL", "3600"))))
+OAUTH_MAX_CLIENTS = max(1, min(500, int(os.getenv("OAUTH_MAX_CLIENTS", "100"))))
 LOCAL_PROTOCOL_METHODS = frozenset(
     {"server/discover", "resources/list", "resources/templates/list"}
 )
 SUPPORTED_MCP_VERSIONS = ["2025-11-25"]
+OAUTH_FORM_PATHS = frozenset({"/oauth/token", "/oauth/revoke", "/oauth/authorize"})
+OAUTH_S2S_PATHS = frozenset({"/oauth/register", "/oauth/token", "/oauth/revoke"})
+dcr_hits: dict[str, deque] = defaultdict(deque)
 networks = [
     ipaddress.ip_network(n) for n in os.getenv("ALLOW_NETS", "127.0.0.1/32").split(",")
 ]
@@ -128,10 +146,16 @@ async def access(r: Request, call_next):
     if host not in hosts or not any(ip in n for n in networks):
         return error(403, "入口不可用")
     path = r.url.path
-    if r.headers.get("origin") not in (None, "https://" + host):
+    origin = r.headers.get("origin")
+    is_metadata = path.startswith("/.well-known/") and r.method == "GET"
+    if not is_metadata and origin not in (None, "https://" + host):
         return error(403, "来源不匹配")
     if r.method in ("POST", "PUT", "PATCH"):
-        if not r.headers.get("content-type", "").lower().startswith("application/json"):
+        ct = r.headers.get("content-type", "").lower()
+        allow_form = path in OAUTH_FORM_PATHS and ct.startswith(
+            "application/x-www-form-urlencoded"
+        )
+        if not (ct.startswith("application/json") or allow_form):
             return error(415, "需要 JSON")
         size = r.headers.get("content-length", "")
         if not size.isdecimal() or len(size) > 9 or int(size) > 4 * 1024 * 1024:
@@ -143,7 +167,7 @@ async def access(r: Request, call_next):
     response.headers.setdefault("Cache-Control", "no-store")
     response.headers.update(
         {
-            "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+            "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*; object-src 'none'",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
         }
@@ -823,6 +847,376 @@ async def backup_status():
     return read_backup_status(backup_status_file)
 
 
+def _oauth_origin(r: Request) -> str:
+    return "https://" + r.headers.get("host", "").lower()
+
+
+def _oauth_error(status: int, code: str, description: str = "") -> JSONResponse:
+    body = {"error": code}
+    if description:
+        body["error_description"] = description
+    return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+async def _parse_oauth_params(r: Request) -> tuple[dict[str, str], dict[str, list[str]]]:
+    ct = r.headers.get("content-type", "").lower()
+    raw = await r.body()
+    if ct.startswith("application/x-www-form-urlencoded"):
+        multi = parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+        flat = {k: v[-1] for k, v in multi.items() if v}
+        return flat, multi
+    try:
+        parsed = json.loads(raw.decode("utf-8") or "{}")
+    except ValueError:
+        return {}, {}
+    if not isinstance(parsed, dict):
+        return {}, {}
+    flat: dict[str, str] = {}
+    multi: dict[str, list[str]] = {}
+    for k, v in parsed.items():
+        if isinstance(v, list):
+            strs = [str(x) for x in v]
+            multi[k] = strs
+            if strs:
+                flat[k] = strs[-1]
+        elif v is not None:
+            flat[k] = str(v)
+            multi[k] = [str(v)]
+    return flat, multi
+
+
+def _extract_basic_client_creds(r: Request) -> tuple[str | None, str | None]:
+    auth = r.headers.get("authorization", "")
+    if auth[:6].lower() != "basic ":
+        return None, None
+    try:
+        decoded = base64.b64decode(auth[6:].strip()).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None, None
+    if ":" not in decoded:
+        return None, None
+    cid, csec = decoded.split(":", 1)
+    return cid, csec
+
+
+def _redirect_with_params(redirect_uri: str, params: dict[str, str]) -> RedirectResponse:
+    sep = "&" if "?" in redirect_uri else "?"
+    return RedirectResponse(
+        url=f"{redirect_uri}{sep}{urlencode(params)}",
+        status_code=302,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/.well-known/oauth-protected-resource")
+@app.get("/.well-known/oauth-protected-resource/mcp")
+async def oauth_protected_resource(r: Request):
+    if not OAUTH_ENABLED:
+        raise HTTPException(404)
+    return JSONResponse(
+        protected_resource_metadata(_oauth_origin(r)),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/.well-known/oauth-authorization-server")
+async def oauth_authorization_server(r: Request):
+    if not OAUTH_ENABLED:
+        raise HTTPException(404)
+    return JSONResponse(
+        authorization_server_metadata(_oauth_origin(r), dcr_enabled=OAUTH_DCR_ENABLED),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/oauth/register")
+async def oauth_register(r: Request):
+    if not OAUTH_ENABLED:
+        raise HTTPException(404)
+    if not OAUTH_DCR_ENABLED:
+        return _oauth_error(403, "invalid_client_metadata", "Dynamic registration is disabled")
+    hits = dcr_hits[r.client.host]
+    while hits and hits[0] < now() - 3600:
+        hits.popleft()
+    if len(hits) >= 20:
+        return _oauth_error(429, "temporarily_unavailable", "Too many registrations")
+    try:
+        payload = await r.json()
+    except ValueError:
+        return _oauth_error(400, "invalid_client_metadata", "Invalid JSON")
+    if not isinstance(payload, dict):
+        return _oauth_error(400, "invalid_client_metadata", "Expected JSON object")
+    raw_uris = payload.get("redirect_uris")
+    if not isinstance(raw_uris, list) or not raw_uris or len(raw_uris) > 10:
+        return _oauth_error(400, "invalid_redirect_uri", "redirect_uris must be a non-empty list")
+    try:
+        valid_uris = [validate_redirect_uri(u) for u in raw_uris]
+    except ValueError as exc:
+        return _oauth_error(400, "invalid_redirect_uri", str(exc))
+    auth_method = str(payload.get("token_endpoint_auth_method") or "none").strip()
+    client_name = str(payload.get("client_name") or "MCP Client").strip()
+    try:
+        client = store.register_oauth_client(
+            client_name,
+            valid_uris,
+            auth_method,
+            max_clients=OAUTH_MAX_CLIENTS,
+        )
+    except ValueError as exc:
+        return _oauth_error(400, "invalid_client_metadata", str(exc))
+    except OverflowError:
+        return _oauth_error(403, "invalid_client_metadata", "Client registration limit reached")
+    hits.append(now())
+    return JSONResponse(client, status_code=201, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/oauth/authorize")
+async def oauth_authorize_get(r: Request):
+    if not OAUTH_ENABLED:
+        raise HTTPException(404)
+    qp = r.query_params
+    response_type = qp.get("response_type", "")
+    client_id = qp.get("client_id", "")
+    redirect_uri = qp.get("redirect_uri", "")
+    code_challenge = qp.get("code_challenge", "")
+    code_challenge_method = qp.get("code_challenge_method", "")
+    state = qp.get("state", "")
+    scope = qp.get("scope", "")
+    client = store.get_oauth_client(client_id)
+    if not client:
+        return _oauth_error(400, "invalid_client", "Unknown client_id")
+    if not redirect_uri or redirect_uri not in client["redirect_uris"]:
+        return _oauth_error(400, "invalid_redirect_uri", "redirect_uri not registered")
+    if response_type != "code":
+        return _redirect_with_params(
+            redirect_uri, {"error": "unsupported_response_type", "state": state}
+        )
+    if code_challenge_method != "S256" or not code_challenge:
+        return _redirect_with_params(
+            redirect_uri, {"error": "invalid_request", "state": state}
+        )
+    try:
+        resource = validate_resource_uri(qp.get("resource"), _oauth_origin(r))
+    except ValueError:
+        return _redirect_with_params(
+            redirect_uri, {"error": "invalid_target", "state": state}
+        )
+    _, req_agent_scope = parse_requested_scope(scope)
+    projects = await active_projects(app.state.pool)
+    csrf_token = secrets.token_urlsafe(24)
+    logged_in = store.verify_session(r.cookies.get("__Host-hub", ""))
+    html_body = render_authorize_page(
+        client_name=client["client_name"],
+        redirect_uri=redirect_uri,
+        client_id=client_id,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
+        state=state,
+        resource=resource,
+        requested_scope=req_agent_scope,
+        projects=projects,
+        csrf_token=csrf_token,
+        logged_in=logged_in,
+    )
+    resp = HTMLResponse(html_body, headers={"Cache-Control": "no-store"})
+    resp.set_cookie(
+        "__Host-oauth-csrf",
+        csrf_token,
+        max_age=600,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+    )
+    return resp
+
+
+@app.post("/oauth/authorize")
+async def oauth_authorize_post(r: Request):
+    if not OAUTH_ENABLED:
+        raise HTTPException(404)
+    flat, multi = await _parse_oauth_params(r)
+    client_id = flat.get("client_id", "")
+    redirect_uri = flat.get("redirect_uri", "")
+    code_challenge = flat.get("code_challenge", "")
+    code_challenge_method = flat.get("code_challenge_method", "")
+    state = flat.get("state", "")
+    action = flat.get("action", "deny")
+    csrf_form = flat.get("csrf_token", "")
+    csrf_cookie = r.cookies.get("__Host-oauth-csrf", "")
+
+    client = store.get_oauth_client(client_id)
+    if not client or redirect_uri not in client["redirect_uris"]:
+        return _oauth_error(400, "invalid_request", "Invalid client or redirect_uri")
+    if not csrf_cookie or not csrf_form or not secrets.compare_digest(csrf_cookie, csrf_form):
+        return _oauth_error(403, "access_denied", "CSRF validation failed")
+    if action != "approve":
+        resp = _redirect_with_params(
+            redirect_uri, {"error": "access_denied", "state": state}
+        )
+        resp.delete_cookie("__Host-oauth-csrf", secure=True, httponly=True, samesite="lax")
+        return resp
+    if code_challenge_method != "S256" or not code_challenge:
+        return _redirect_with_params(
+            redirect_uri, {"error": "invalid_request", "state": state}
+        )
+    try:
+        resource = validate_resource_uri(flat.get("resource"), _oauth_origin(r))
+    except ValueError:
+        return _redirect_with_params(
+            redirect_uri, {"error": "invalid_target", "state": state}
+        )
+
+    logged_in = store.verify_session(r.cookies.get("__Host-hub", ""))
+    projects = await active_projects(app.state.pool)
+    if not logged_in:
+        attempts = failures[r.client.host]
+        while attempts and attempts[0] < now() - 300:
+            attempts.popleft()
+        if len(attempts) >= 10:
+            return _oauth_error(429, "temporarily_unavailable", "Too many attempts")
+        if not store.verify_admin_password(flat.get("password", "")):
+            attempts.append(now())
+            html_body = render_authorize_page(
+                client_name=client["client_name"],
+                redirect_uri=redirect_uri,
+                client_id=client_id,
+                code_challenge=code_challenge,
+                code_challenge_method=code_challenge_method,
+                state=state,
+                resource=resource,
+                requested_scope=flat.get("scope", "read"),
+                projects=projects,
+                csrf_token=csrf_cookie,
+                logged_in=False,
+                error_message="管理密码不正确，请重试。",
+            )
+            return HTMLResponse(html_body, status_code=401, headers={"Cache-Control": "no-store"})
+        attempts.clear()
+
+    scope = "write" if flat.get("scope") == "write" else "read"
+    project_mode = "all" if flat.get("project_mode") == "all" else "scoped"
+    selected_projects = multi.get("allowed_projects", [])
+    valid_ext_ids = {p["external_id"] for p in projects if p.get("external_id")}
+    allowed_projects = [p for p in selected_projects if p in valid_ext_ids]
+    if project_mode == "scoped" and not allowed_projects:
+        html_body = render_authorize_page(
+            client_name=client["client_name"],
+            redirect_uri=redirect_uri,
+            client_id=client_id,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            state=state,
+            resource=resource,
+            requested_scope=scope,
+            projects=projects,
+            csrf_token=csrf_cookie,
+            logged_in=logged_in,
+            error_message="限定项目模式下请至少选择一个项目。",
+        )
+        return HTMLResponse(html_body, status_code=400, headers={"Cache-Control": "no-store"})
+
+    try:
+        ttl_days = int(flat.get("refresh_ttl_days", "30"))
+    except ValueError:
+        ttl_days = 30
+    code = store.create_oauth_code(
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        code_challenge=code_challenge,
+        resource=resource,
+        scope=scope,
+        project_mode=project_mode,
+        allowed_projects=allowed_projects,
+        refresh_ttl_days=ttl_days,
+    )
+    resp = _redirect_with_params(redirect_uri, {"code": code, "state": state})
+    resp.delete_cookie("__Host-oauth-csrf", secure=True, httponly=True, samesite="lax")
+    return resp
+
+
+@app.post("/oauth/token")
+async def oauth_token(r: Request):
+    if not OAUTH_ENABLED:
+        raise HTTPException(404)
+    flat, _ = await _parse_oauth_params(r)
+    basic_id, basic_secret = _extract_basic_client_creds(r)
+    client_id = basic_id or flat.get("client_id", "")
+    client_secret = basic_secret or flat.get("client_secret")
+    grant_type = flat.get("grant_type", "")
+
+    client = store.get_oauth_client(client_id)
+    if not client or not store.verify_oauth_client_secret(client, client_secret):
+        return _oauth_error(401, "invalid_client", "Client authentication failed")
+
+    if grant_type == "authorization_code":
+        code = flat.get("code", "")
+        redirect_uri = flat.get("redirect_uri", "")
+        code_verifier = flat.get("code_verifier", "")
+        grant = store.consume_oauth_code(code, client_id, redirect_uri)
+        if not grant:
+            return _oauth_error(400, "invalid_grant", "Invalid or expired authorization code")
+        if not verify_pkce_s256(code_verifier, grant["code_challenge"]):
+            return _oauth_error(400, "invalid_grant", "PKCE verification failed")
+        if flat.get("resource"):
+            try:
+                res = validate_resource_uri(flat.get("resource"), _oauth_origin(r))
+            except ValueError:
+                return _oauth_error(400, "invalid_target", "Resource mismatch")
+            if res != grant["resource"]:
+                return _oauth_error(400, "invalid_target", "Resource mismatch")
+        issued = store.issue_oauth_tokens(
+            client_id=client_id,
+            client_name=client["client_name"],
+            scope=grant["scope"],
+            project_mode=grant["project_mode"],
+            allowed_projects=grant["allowed_projects"],
+            resource=grant["resource"],
+            access_ttl=OAUTH_ACCESS_TTL,
+            refresh_ttl_days=grant["refresh_ttl_days"],
+        )
+        return JSONResponse(
+            {
+                "access_token": issued["access_token"],
+                "token_type": "Bearer",
+                "expires_in": issued["expires_in"],
+                "refresh_token": issued["refresh_token"],
+                "scope": issued["scope"],
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    if grant_type == "refresh_token":
+        rt = flat.get("refresh_token", "")
+        rotated = store.rotate_oauth_refresh_token(
+            rt, client_id, access_ttl=OAUTH_ACCESS_TTL
+        )
+        if not rotated:
+            return _oauth_error(400, "invalid_grant", "Invalid or revoked refresh token")
+        return JSONResponse(
+            {
+                "access_token": rotated["access_token"],
+                "token_type": "Bearer",
+                "expires_in": rotated["expires_in"],
+                "refresh_token": rotated["refresh_token"],
+                "scope": rotated["scope"],
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    return _oauth_error(400, "unsupported_grant_type", "Unsupported grant_type")
+
+
+@app.post("/oauth/revoke")
+async def oauth_revoke(r: Request):
+    if not OAUTH_ENABLED:
+        raise HTTPException(404)
+    flat, _ = await _parse_oauth_params(r)
+    token = flat.get("token", "")
+    if token:
+        store.revoke_oauth_token(token)
+    return JSONResponse({}, status_code=200, headers={"Cache-Control": "no-store"})
+
+
 @app.api_route("/mcp", methods=["POST", "DELETE"])
 async def mcp(r: Request):
     t0 = time.monotonic()
@@ -830,7 +1224,13 @@ async def mcp(r: Request):
     token = auth[7:] if auth[:7].lower() == "bearer " else ""
     key = store.authenticate_key(token)
     if not key:
-        return error(401, "令牌无效或已过期")
+        resp = error(401, "令牌无效或已过期")
+        if OAUTH_ENABLED:
+            host = r.headers.get("host", "").lower()
+            resp.headers["WWW-Authenticate"] = (
+                f'Bearer resource_metadata="https://{host}/.well-known/oauth-protected-resource"'
+            )
+        return resp
     sid = r.headers.get("mcp-session-id")
     if sid and (
         sid not in bindings

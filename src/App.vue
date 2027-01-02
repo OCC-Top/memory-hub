@@ -1056,6 +1056,7 @@ function onModalKey(e) {
                   <tr v-for="k in keys" :key="k.id">
                     <td>
                       <strong>{{ k.name }}</strong>
+                      <span v-if="k.auth_type === 'oauth'" class="tag-quiet" style="margin-left: 6px">OAuth</span>
                       <p class="mono">{{ k.prefix }}…</p>
                     </td>
                     <td>{{ k.scope === "read" ? t("tokens.read") : t("tokens.write") }}</td>
